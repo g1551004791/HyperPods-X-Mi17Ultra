@@ -180,6 +180,13 @@ public final class HyperPodsModule extends XposedModule {
                 moduleLog(Log.WARN, "HyperPods-X", "Bluetooth Settings spatial controls unavailable", error);
             }
             try {
+                NativeAirPodsSpatialAdapter.install(this, loader, settingsHub);
+                installed("Native AirPods spatial switch");
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                Compatibility.failed("Native AirPods spatial switch", error);
+                moduleLog(Log.WARN, "HyperPods-X", "Native AirPods spatial switch unavailable", error);
+            }
+            try {
                 Class<?> devicePreference=Class.forName("com.android.settings.bluetooth.BluetoothDevicePreference",false,loader);
                 Method click=devicePreference.getDeclaredMethod("onClick",View.class);
                 hook(click).intercept(chain->{

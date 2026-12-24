@@ -6,6 +6,19 @@ HyperPods-X 是面向小米 HyperOS 的 AirPods 系统级集成模块（Android 
 
 [下载 Releases](https://github.com/YeFeng233/HyperPods-X/releases) · [CI 构建记录](https://github.com/YeFeng233/HyperPods-X/actions/workflows/build-release.yml) · [真机联调记录](docs/TEST-REPORT.md)
 
+## 来源说明
+
+本仓库是 [YeFeng233/HyperPods-X](https://github.com/YeFeng233/HyperPods-X) 的第三方修改版（fork），遵循 **GNU GPL-3.0-or-later**，原始版权归 YeFeng233 及上游贡献者所有；完整上游提交历史已保留，分叉基线为上游 `638da99`。
+
+本修改版针对 **Xiaomi 17 Ultra（HyperOS 4 / Android 17）** 做了以下改动：
+
+- 空间音频控制迁入常驻宿主 `com.xiaomi.bluetooth`（`SpatialLink`、`SpatialHost.hubBridge`、`HubHost.standaloneControl`）：App 退出后仍可切换固定/关闭声场
+- 系统蓝牙详情页“空间音频”开关与融合设备中心卡片状态同步（`NativeAirPodsSpatialAdapter`、`BluetoothSettingsSpatialAdapter`、`HubReader`）
+- 修正动态头部追踪左右声像镜像（`Motion.kt` 对 yaw 取反）：左转头右耳更响、右转头左耳更响
+- `CodecInjector` 增加 Xiaomi 17 Pro Max / 17 Ultra build id 白名单
+
+除上述改动外，其余代码与上游一致。
+
 ## 运行基线
 
 - 当前源码构建的 APK 最低要求 **Android 16（API 36）**。

@@ -180,7 +180,9 @@ class MotionCalibration {
         /** Converts calibrated HID components into Dolby's Rz(yaw) * Rx(pitch) vector. */
         fun toHeadToStage(hid: List<Double>): List<Double> {
             require(hid.size == 3 && hid.all { it.isFinite() })
-            val yaw = hid[2]
+            // Dolby's headToStage Rz is CCW-positive: a head yaw to the right is a negative
+            // rotation, so the right-positive HID yaw must be negated here.
+            val yaw = -hid[2]
             val pitch = -hid[0]
             val cy = cos(yaw / 2)
             val sy = sin(yaw / 2)

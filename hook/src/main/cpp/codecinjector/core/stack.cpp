@@ -232,11 +232,13 @@ struct Image {
 };
 
 bool known_bluetooth_abi(const dl_phdr_info& image) {
-    // These private codec object and vtable layouts were verified on this Bluetooth APEX.
+    // These private codec object and vtable layouts were verified on these Bluetooth APEX builds.
     // Vendor builds can keep the same symbols while changing the objects behind them.
-    constexpr uint8_t verified[] = {
-        0xd4, 0x90, 0x07, 0x5e, 0xe8, 0x5a, 0x30, 0x56,
-        0x47, 0xd1, 0xf6, 0xac, 0xf7, 0x0d, 0x7e, 0x40,
+    static constexpr uint8_t verified[][16] = {
+        // 17 Pro Max
+        {0xd4, 0x90, 0x07, 0x5e, 0xe8, 0x5a, 0x30, 0x56, 0x47, 0xd1, 0xf6, 0xac, 0xf7, 0x0d, 0x7e, 0x40},
+        // 17 Ultra (nezha)
+        {0xe2, 0x91, 0x1f, 0xd0, 0x0d, 0x15, 0x2b, 0x41, 0x87, 0x28, 0xed, 0xd5, 0xb3, 0x74, 0x29, 0x31},
     };
     for (size_t i = 0; i < image.dlpi_phnum; ++i) {
         const auto& segment = image.dlpi_phdr[i];
@@ -252,8 +254,10 @@ bool known_bluetooth_abi(const dl_phdr_info& image) {
             const size_t description_size = (static_cast<size_t>(note.n_descsz) + 3) & ~size_t{3};
             if (name_size > remaining || description_size > remaining - name_size) break;
             if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 &&
-                    note.n_descsz == sizeof(verified) && memcmp(bytes, "GNU", 4) == 0 &&
-                    memcmp(bytes + name_size, verified, sizeof(verified)) == 0) return true;
+                    note.n_descsz == sizeof(verified[0]) && memcmp(bytes, "GNU", 4) == 0) {
+                for (const auto& id : verified)
+                    if (memcmp(bytes + name_size, id, sizeof(id)) == 0) return true;
+            }
             bytes += name_size + description_size;
             remaining -= name_size + description_size;
         }

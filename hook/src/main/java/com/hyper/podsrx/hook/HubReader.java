@@ -162,9 +162,10 @@ final class HubReader implements SharedPreferences {
             }
             // Hub state is live by construction; the freshness checks written for preferences pass.
             case "updated": return s.address.isEmpty() ? 0L : System.currentTimeMillis();
-            case "panel_heartbeat": return s.controlAlive() ? SystemClock.elapsedRealtime() : -1L;
+            case "panel_heartbeat": return s.control.connected ? SystemClock.elapsedRealtime() : -1L;
             case "replace_system_popup": return s.replaceSystemPopup;
-            case "native_connected": return s.controlAlive();
+            // The control is alive while either the app or the hub's renderer snapshot backs it.
+            case "native_connected": return s.control.connected;
             case "native_left": return level(s.readings, 4);
             case "native_right": return level(s.readings, 2);
             case "native_box": case "native_box_history": return level(s.readings, 8);

@@ -6,6 +6,19 @@ HyperPods-X is a system-level AirPods integration module (Android app + LSPosed 
 
 [Releases](https://github.com/YeFeng233/HyperPods-X/releases) · [CI Builds](https://github.com/YeFeng233/HyperPods-X/actions/workflows/build-release.yml) · [Device Test Report](docs/TEST-REPORT.md)
 
+## Source & Attribution
+
+This repository is a third-party fork of [YeFeng233/HyperPods-X](https://github.com/YeFeng233/HyperPods-X), licensed under **GNU GPL-3.0-or-later**. Original copyright belongs to YeFeng233 and upstream contributors. Full upstream history is preserved; the fork is based on upstream commit `638da99`.
+
+Changes specific to this fork (targeting **Xiaomi 17 Ultra, HyperOS 4 / Android 17**):
+
+- Moved spatial audio control into the persistent `com.xiaomi.bluetooth` host (`SpatialLink`, `SpatialHost.hubBridge`, `HubHost.standaloneControl`), so Fixed/Off can still be toggled after the app exits
+- Synced the native Bluetooth settings spatial audio switch and the Device Hub card (`NativeAirPodsSpatialAdapter`, `BluetoothSettingsSpatialAdapter`, `HubReader`)
+- Fixed the mirrored left/right panning in dynamic head tracking (yaw negated in `Motion.kt`): turning left makes the right ear louder, turning right makes the left ear louder
+- Added Xiaomi 17 Pro Max / 17 Ultra build IDs to the `CodecInjector` allowlist
+
+All other code is unchanged from upstream.
+
 ## Target Baseline
 
 - APKs built from the current source require **Android 16 (API 36)** or later.

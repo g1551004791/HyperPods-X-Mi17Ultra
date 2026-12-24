@@ -45,6 +45,7 @@ final class SpatialHost extends Binder {
     private final SpatialOutputPreference legacy;
     private final BluetoothAdapter adapter;
     private final int appUid;
+    private final int hubUid;
     private final Method getActiveDevice;
     private final Method getCodecStatus;
     private final Method setCodecConfigPreference;
@@ -86,6 +87,7 @@ final class SpatialHost extends Binder {
         legacy = new SpatialOutputPreference();
         adapter = context.getSystemService(BluetoothManager.class).getAdapter();
         appUid = context.getPackageManager().getPackageUid(SpatialWire.APP, 0);
+        hubUid = packageUid(context, HubWire.HOST);
         getActiveDevice = BluetoothA2dp.class.getMethod("getActiveDevice");
         getCodecStatus = BluetoothA2dp.class.getMethod("getCodecStatus", BluetoothDevice.class);
         setCodecConfigPreference = BluetoothA2dp.class.getMethod(
@@ -98,6 +100,18 @@ final class SpatialHost extends Binder {
             if (closed || !ReloadLifecycle.isActive()) return;
             long age = SystemClock.elapsedRealtime() - intent.getLongExtra("created", 0);
             if (age < 0 || age > 1000 || getSentFromUid() != appUid) return;
+            Bundle result = new Bundle();
+            result.putBinder("bridge", SpatialHost.this);
+            setResultExtras(result);
+            setResultCode(1);
+        }
+    };
+    /** The hub's line: it keeps the spatial switch served while the app is gone. */
+    private final BroadcastReceiver hubBridge = new BroadcastReceiver() {
+        @Override public void onReceive(Context receiverContext, Intent intent) {
+            if (closed || !ReloadLifecycle.isActive()) return;
+            long age = SystemClock.elapsedRealtime() - intent.getLongExtra("created", 0);
+            if (age < 0 || age > 1000 || hubUid < 0 || getSentFromUid() != hubUid) return;
             Bundle result = new Bundle();
             result.putBinder("bridge", SpatialHost.this);
             setResultExtras(result);
@@ -159,6 +173,8 @@ final class SpatialHost extends Binder {
 
     private void start() {
         context.registerReceiver(bridge, new IntentFilter(SpatialWire.ACTION), SpatialWire.PERMISSION,
+            main, Context.RECEIVER_EXPORTED);
+        context.registerReceiver(hubBridge, new IntentFilter(SpatialWire.HOST_ACTION), null,
             main, Context.RECEIVER_EXPORTED);
         context.registerReceiver(renderPreference, new IntentFilter(BluetoothAudioWire.SET_FIXED), null,
             main, Context.RECEIVER_EXPORTED);
@@ -314,8 +330,12 @@ final class SpatialHost extends Binder {
         try {
             BroadcastOptions options = BroadcastOptions.makeBasic();
             options.setShareIdentityEnabled(true);
+            Bundle shared = options.toBundle();
             context.sendBroadcast(new Intent(BluetoothAudioWire.CHANGED).setPackage(SpatialWire.APP),
-                null, options.toBundle());
+                null, shared);
+            // The state hub drives fixed spatial while the app process is not running.
+            context.sendBroadcast(new Intent(BluetoothAudioWire.CHANGED).setPackage(HubWire.HOST),
+                null, shared);
         } catch (RuntimeException error) {
             DiagnosticLog.w(TAG, "Spatial state notice failed", error);
         }
@@ -420,6 +440,11 @@ final class SpatialHost extends Binder {
         return response;
     }
 
+    private static int packageUid(Context context, String pkg) {
+        try { return context.getPackageManager().getPackageUid(pkg, 0); }
+        catch (PackageManager.NameNotFoundException missing) { return -1; }
+    }
+
     private synchronized void close() {
         closed = true;
         BluetoothAudioNative.setEnabled(false);
@@ -427,6 +452,7 @@ final class SpatialHost extends Binder {
         stopTracking();
         config.unregisterOnSharedPreferenceChangeListener(configListener);
         try { context.unregisterReceiver(bridge); } catch (IllegalArgumentException ignored) {}
+        try { context.unregisterReceiver(hubBridge); } catch (IllegalArgumentException ignored) {}
         try { context.unregisterReceiver(renderPreference); } catch (IllegalArgumentException ignored) {}
         try { context.unregisterReceiver(routes); } catch (IllegalArgumentException ignored) {}
         audio.removeOnModeChangedListener(modeListener);
@@ -444,7 +470,11 @@ final class SpatialHost extends Binder {
 
     @Override protected boolean onTransact(int operation, Parcel data, Parcel reply, int flags) throws RemoteException {
         if (operation == INTERFACE_TRANSACTION) return super.onTransact(operation, data, reply, flags);
-        if (Binder.getCallingUid() != appUid) throw new SecurityException("Unsupported caller");
+        int caller = Binder.getCallingUid();
+        boolean hub = hubUid >= 0 && caller == hubUid;
+        if (caller != appUid && !hub) throw new SecurityException("Unsupported caller");
+        if (hub && operation != SpatialWire.QUERY && operation != SpatialWire.FIXED)
+            throw new SecurityException("Unsupported spatial request");
         data.enforceInterface(SpatialWire.DESCRIPTOR);
         Bundle request = data.readBundle(getClass().getClassLoader());
         data.enforceNoDataAvail();

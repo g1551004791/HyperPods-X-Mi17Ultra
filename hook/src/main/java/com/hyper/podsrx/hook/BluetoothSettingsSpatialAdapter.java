@@ -112,7 +112,9 @@ final class BluetoothSettingsSpatialAdapter {
     }
 
     private boolean manages(Object controller, HubBundles.State snapshot) throws ReflectiveOperationException {
-        if (!ReloadLifecycle.isActive() || !snapshot.controlAlive() || snapshot.control.spatialMode == SpatialWire.MODE_UNKNOWN ||
+        // The hub serves a renderer-backed control while the app is gone, so connected alone
+        // decides whether the switches have a session to talk to.
+        if (!ReloadLifecycle.isActive() || !snapshot.control.connected || snapshot.control.spatialMode == SpatialWire.MODE_UNKNOWN ||
                 (!snapshot.control.spatialAvailable && managed.get() != controller) || snapshot.address.isEmpty()) return false;
         return snapshot.address.equalsIgnoreCase((String) address.invoke(cachedDevice.get(controller)));
     }

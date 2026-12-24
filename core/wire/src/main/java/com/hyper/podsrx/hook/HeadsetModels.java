@@ -46,4 +46,9 @@ public final class HeadsetModels {
     public static boolean nativeControls(String model) {
         return of(model, -1).nativeControls;
     }
+
+    /** The AACP model code matching a verified proximity product id, or empty when unknown. */
+    public static String code(int product) {
+        return product == PRO_3_PRODUCT ? "A3065" : "";
+    }
 }

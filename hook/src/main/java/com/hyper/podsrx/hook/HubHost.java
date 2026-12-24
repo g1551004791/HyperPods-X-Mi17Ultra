@@ -35,6 +35,7 @@ import com.hyper.podsrx.protocol.CaseThrottle;
 import com.hyper.podsrx.protocol.Proximity;
 import com.hyper.podsrx.protocol.Reading;
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -51,6 +52,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private static final long NOTIFY_WINDOW_MS = 250;
     /** Out of range, nothing refreshes the readings; past this age they are hidden. */
     private static final long STALE_READING_MS = 60_000;
+    /** The standalone spatial snapshot is re-read at most this often per reader. */
+    private static final long SPATIAL_REFRESH_MS = 250;
     private static final String[] CONSUMERS = {"com.xiaomi.bluetooth", "com.milink.service", "com.miui.securitycenter", "com.android.settings"};
     private static final int PER_USER_RANGE = 100000;
 
@@ -80,6 +83,12 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     private NativeAacpHost nativeAacp;
     private Object airCoreManager;
     private Method airCoreRetry;
+    /** Reads and toggles the renderer in the Bluetooth audio process without the app. */
+    private SpatialLink spatialLink;
+    private BroadcastReceiver spatialReceiver;
+    /** The renderer's spatial state while no app is connected; null until known. */
+    private HubBundles.Control standalone;
+    private long standaloneAt;
 
     // Guarded by this.
     private final BatteryLedger ledger = new BatteryLedger();
@@ -88,6 +97,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     /** Written under the lock, read anywhere. */
     private volatile String address;
     private int product = -1;
+    /** The AACP identity last pushed by the app; kept for the app-less renderer snapshot. */
+    private String model = "", name = "";
     private IBinder callback;
     private IBinder.DeathRecipient death;
     private PendingIntent popupCredential, controlTarget;
@@ -147,12 +158,23 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             Compatibility.failed("Native AACP", error);
             DiagnosticLog.w(TAG, "Native AACP bridge unavailable", error);
         }
+        host.spatialLink = new SpatialLink(context, host.main);
+        host.spatialReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent intent) {
+                if (host.closed || !ReloadLifecycle.isActive() || !BluetoothAudioWire.CHANGED.equals(intent.getAction())) return;
+                if (getSentFromUid() != Process.BLUETOOTH_UID) return;
+                host.refreshSpatialAsync();
+            }
+        };
+        context.registerReceiver(host.spatialReceiver, new IntentFilter(BluetoothAudioWire.CHANGED), null,
+            host.main, Context.RECEIVER_EXPORTED);
         instance = host;
         host.widget.start();
         host.scan.start();
         host.sight();
         host.publish();
         host.announceReady();
+        host.refreshSpatialAsync();
         DiagnosticLog.i(TAG, "State hub ready");
         return host;
     }
@@ -203,12 +225,16 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     synchronized PendingIntent controlTarget() { return controlTarget; }
 
     boolean requestSpatialMode(String target, int mode) {
+        boolean appAlive;
         PendingIntent command;
         synchronized (this) {
-            if (closed || !ReloadLifecycle.canStartOperation() || callback == null || address.isEmpty() ||
-                    !address.equalsIgnoreCase(target) || !control.canRequestSpatialMode(mode)) return false;
+            if (closed || !ReloadLifecycle.canStartOperation() || address.isEmpty() ||
+                    !address.equalsIgnoreCase(target)) return false;
+            appAlive = callback != null;
             command = controlTarget;
+            if (appAlive && !control.canRequestSpatialMode(mode)) return false;
         }
+        if (!appAlive) return requestStandaloneSpatial(mode);
         if (command == null) return false;
         try {
             command.send(context, 0, new Intent().putExtra("address", target)
@@ -218,6 +244,99 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             DiagnosticLog.w(TAG, "Native spatial command unavailable", error);
             return false;
         }
+    }
+
+    /**
+     * App-less path: fixed spatial is a renderer preference in the Bluetooth audio process, so
+     * the hub reads it, validates the request and writes it there. Head tracking stays with the
+     * app because its motion stream is driven from the app process.
+     */
+    private boolean requestStandaloneSpatial(int mode) {
+        SpatialLink link = spatialLink;
+        if (link == null || (mode != SpatialWire.MODE_OFF && mode != SpatialWire.MODE_FIXED)) return false;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            refreshSpatialAsync();
+            return false;
+        }
+        HubBundles.Control current = standaloneControl(link.query(address));
+        synchronized (this) {
+            if (closed || callback != null) return false;
+            standalone = current;
+            standaloneAt = SystemClock.elapsedRealtime();
+        }
+        if (current == null || !current.canRequestSpatialMode(mode)) {
+            publish();
+            return false;
+        }
+        boolean sent = link.setFixed(address, mode == SpatialWire.MODE_FIXED);
+        HubBundles.Control after = standaloneControl(link.query(address));
+        synchronized (this) {
+            if (!closed && callback == null) standalone = after;
+        }
+        publish();
+        return sent;
+    }
+
+    /** The renderer state mapped into the control shape the spatial switches read. */
+    private HubBundles.Control standaloneControl(SpatialLink.View view) {
+        if (view == null || !view.ok) return null;
+        String knownModel, knownName;
+        int knownProduct;
+        synchronized (this) { knownModel = model; knownName = name; knownProduct = product; }
+        if (knownModel.isEmpty()) {
+            int id = knownProduct >= 0 ? knownProduct : preferences.getInt("panel_product", -1);
+            knownModel = HeadsetModels.code(id);
+            if (knownName.isEmpty()) knownName = HeadsetModels.of(knownModel, id).name;
+        }
+        // Head tracking needs the app's motion bridge, so calibrated stays false and only the
+        // fixed spatial switch (and turning it off) is offered without the app.
+        return new HubBundles.Control(true, knownModel, knownName, "", Collections.emptyList(), Collections.emptyMap(),
+            false, 0L, view.route, view.spatialMode(), view.spatialAvailable(), false, false, -1);
+    }
+
+    /** Re-reads the renderer synchronously; callers off the main thread only. */
+    private void refreshStandaloneSpatial() {
+        SpatialLink link = spatialLink;
+        if (link == null) return;
+        boolean due;
+        synchronized (this) { due = !closed && callback == null && !address.isEmpty(); }
+        if (!due) return;
+        HubBundles.Control next = standaloneControl(link.query(address));
+        boolean changed;
+        synchronized (this) {
+            if (closed || callback != null) return;
+            standaloneAt = SystemClock.elapsedRealtime();
+            changed = standalone == null ? next != null : next == null || !next.sameContent(standalone);
+            if (!changed) return;
+            standalone = next;
+        }
+        publish();
+    }
+
+    private void refreshSpatialAsync() {
+        SpatialLink link = spatialLink;
+        if (link == null) return;
+        link.run(() -> {
+            boolean appAbsent;
+            synchronized (this) { appAbsent = !closed && callback == null; }
+            if (appAbsent) refreshStandaloneSpatial();
+        });
+    }
+
+    /** The state other hosts read; refreshes the app-less spatial view on demand. */
+    HubBundles.State stateForRead() {
+        boolean due;
+        synchronized (this) {
+            due = !closed && callback == null && spatialLink != null && !address.isEmpty()
+                && SystemClock.elapsedRealtime() - standaloneAt >= SPATIAL_REFRESH_MS;
+        }
+        if (due && Looper.myLooper() != Looper.getMainLooper()) refreshStandaloneSpatial();
+        return state;
+    }
+
+    /** The control snapshot consumers see: the app's while it is connected, else the renderer's. */
+    private HubBundles.Control visibleControl() {
+        return callback == null && standalone != null ? standalone : control;
     }
 
     boolean hasNativeAacp(String target) {
@@ -278,7 +397,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 HubHost hub = instance;
                 int uid = Binder.getCallingUid();
                 if (hub == null || !hub.mayRead(uid)) return null;
-                if (HubWire.STATE_METHOD.equals(method)) return hub.state.toBundle();
+                if (HubWire.STATE_METHOD.equals(method)) return hub.stateForRead().toBundle();
                 ContentProvider endpoint = (ContentProvider) chain.getThisObject();
                 Bundle request = (Bundle) chain.getArg(2);
                 if (uid % PER_USER_RANGE != Process.SYSTEM_UID || request == null ||
@@ -304,12 +423,15 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         if (closed) return;
         closed = true;
         if (instance == this) instance = null;
-        for (BroadcastReceiver registered : new BroadcastReceiver[] {receiver, capabilityReceiver}) {
+        for (BroadcastReceiver registered : new BroadcastReceiver[] {receiver, capabilityReceiver, spatialReceiver}) {
             if (registered == null) continue;
             try { context.unregisterReceiver(registered); } catch (IllegalArgumentException ignored) {}
         }
         receiver = null;
         capabilityReceiver = null;
+        spatialReceiver = null;
+        if (spatialLink != null) spatialLink.close();
+        spatialLink = null;
         if (nativeAacp != null) nativeAacp.close();
         unlinkCallback();
         scan.close();
@@ -545,7 +667,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             Boolean open = lid.open();
             int lidState = open == null ? HubBundles.LID_UNKNOWN : open ? HubBundles.LID_OPEN : HubBundles.LID_CLOSED;
             int model = product >= 0 ? product : preferences.getInt("panel_product", -1);
-            next = new HubBundles.State(address, ledger.getReadings(), lidState, model, control, callback != null, replace,
+            next = new HubBundles.State(address, ledger.getReadings(), lidState, model, visibleControl(), callback != null, replace,
                 scan.mode(), parser.broadcasts, parser.trusted, parser.candidates, parser.matches, started);
             state = next;
         }
@@ -615,7 +737,10 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             if (closed || callback != dead) return;
             unlinkCallback();
             loseControl();
+            standalone = null;
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) refreshSpatialAsync();
+        else refreshStandaloneSpatial();
         DiagnosticLog.i(TAG, "App left the hub");
         sight();
         publish();
@@ -636,6 +761,9 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         ledger.clear();
         alerts = notifier.restore(next);
         product = -1;
+        model = "";
+        name = "";
+        standalone = null;
         DiagnosticLog.i(TAG, "Hub bound to a new headset");
     }
 
@@ -673,6 +801,8 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                     if (callback == null) return HubWire.DENIED;
                     if (control.connected && !next.connected) controlLostAt = SystemClock.elapsedRealtime();
                     control = next;
+                    if (!next.model.isEmpty()) model = next.model;
+                    if (!next.name.isEmpty()) name = next.name;
                     ledger.apply(next.batteries, true, true, SystemClock.elapsedRealtime());
                 }
                 boolean nativePrepared = nativeAacp != null && nativeAacp.rememberModel(next.model);

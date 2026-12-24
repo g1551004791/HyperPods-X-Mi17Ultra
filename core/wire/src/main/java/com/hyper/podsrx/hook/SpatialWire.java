@@ -5,6 +5,8 @@ public final class SpatialWire {
     private SpatialWire() {}
     public static final String APP="com.hyper.podsrx";
     public static final String ACTION=APP+".SPATIAL_BRIDGE";
+    /** Ordered broadcast from the state hub; SpatialHost answers with its binder. */
+    public static final String HOST_ACTION=APP+".SPATIAL_HOST_BRIDGE";
     public static final String PERMISSION=APP+".permission.SPATIAL";
     public static final String DESCRIPTOR=APP+".Spatial.v2";
     public static final int QUERY=1, FIXED=2, START=3, POSE=4, STOP=5;
