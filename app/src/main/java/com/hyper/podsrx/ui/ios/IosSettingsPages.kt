@@ -270,6 +270,7 @@ private fun LazyListScope.SpatialSettings(state: PodsState, strings: Strings) {
                 } else {
                     RowItem(if (spatial.calibrated) strings(R.string.recalibrate) else strings(R.string.three_axis_calibration), enabled = ready && !tracking) { PodsService.spatialBeginCalibration() }
                     RowItem(strings(R.string.recenter_facing_phone), enabled = spatial.nativeActive && !spatial.trackingStarting) { PodsService.spatialRecenter() }
+                    ToggleRow(strings(R.string.aim_at_phone), strings(R.string.aim_at_phone_description), spatial.phoneAnchored, enabled = spatial.nativeActive && !spatial.trackingStarting) { PodsService.spatialAnchorPhone(it) }
                 }
             }
             if (!spatial.calibrated) SettingsFootnote(strings(R.string.calibration_first_tracking_footnote))

@@ -458,6 +458,9 @@
     <string name="calibration_follow_actions">"按提示完成三个头部动作"</string>
     <string name="recenter_facing_phone">"正视手机并回中"</string>
     <string name="recenter_description">"手机位置改变后，重新确定前方"</string>
+    <string name="aim_at_phone">"声场对准手机"</string>
+    <string name="aim_at_phone_description">"声场固定在手机所在方向：转动手机时跟随，转动头部时声源不动。挪动手机后请重新对准。"</string>
+    <string name="aim_at_phone_hint">"请正视手机后开启"</string>
     <string name="minimum_tone_volume">"最低提示音量为15"</string>
     <string name="write_not_verified">"写入尚未验证，当前仅显示耳机报告值"</string>
     <string name="pending_and_readback">"%1$s · 耳机当前回读：%2$s"</string>

@@ -168,11 +168,18 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         host.motion = new MotionHost(context, host.spatialLink);
         if (host.nativeAacp != null) host.nativeAacp.attachMotion(host.motion);
         host.motion.attach();
+        host.motion.restorePhoneAnchor();
         // The hub can restart on its own (module reload, crash recovery) with no app around to
         // die and trigger the takeover. If the persisted intent is already there, honour it.
         if (host.motion.ownsTracking() && host.nativeAacp != null) {
             HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "hub booted with a persisted tracking intent");
-            host.main.postDelayed(host.nativeAacp::motionRouteReady, 1500);
+            host.main.postDelayed(() -> {
+                boolean appAlive;
+                synchronized (host) { appAlive = host.closed || host.callback != null; }
+                // The app may have joined during the delay and released usage; only take over
+                // when it is really absent, or both would fight for the renderer's session.
+                if (!appAlive && ReloadLifecycle.isActive()) host.nativeAacp.motionRouteReady();
+            }, 1500);
         }
         host.spatialReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent intent) {
@@ -906,6 +913,11 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 return nativeAacp != null && nativeAacp.write(HubBundles.AacpPacket.from(request)) ? HubWire.OK : HubWire.FAILED;
             case HubWire.RESTART_AACP:
                 return nativeAacp != null && nativeAacp.restart(HubBundles.AacpPacket.from(request)) ? HubWire.OK : HubWire.FAILED;
+            case HubWire.ANCHOR_PHONE:
+                // "Aim at phone": pin the sound stage to the phone's heading (or release it).
+                if (closed || callback == null || motion == null) return HubWire.FAILED;
+                motion.anchorToPhone(request.getBoolean("enabled", false));
+                return HubWire.OK;
             case HubWire.CONFIG_MOTION:
                 // Calibration or the tracking choice changed while the app stays connected.
                 if (closed || callback == null || motion == null) return HubWire.FAILED;

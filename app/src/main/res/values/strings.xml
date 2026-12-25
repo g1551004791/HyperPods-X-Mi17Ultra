@@ -461,6 +461,9 @@
     <string name="calibration_follow_actions">"Follow the instructions for three head movements"</string>
     <string name="recenter_facing_phone">"Face Your Phone and Recenter"</string>
     <string name="recenter_description">"Set the forward direction again after moving your phone"</string>
+    <string name="aim_at_phone">"Stage follows phone"</string>
+    <string name="aim_at_phone_description">"Pins the sound stage to where the phone is: turning the phone turns the stage, turning your head leaves the source in place. Aim again after moving the phone."</string>
+    <string name="aim_at_phone_hint">"Face the phone, then turn on"</string>
     <string name="minimum_tone_volume">"The minimum tone volume is 15"</string>
     <string name="write_not_verified">"Writing has not been verified. Only the value reported by the earbuds is shown"</string>
     <string name="pending_and_readback">"%1$s · Current earbud readback: %2$s"</string>

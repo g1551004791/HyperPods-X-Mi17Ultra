@@ -203,7 +203,7 @@ private fun LazyListScope.spatialSettings(state: PodsState, strings: Strings) {
         }
     }
     miuixFootnote("spatialHelp", "固定模式让声音环绕在你周围。头部追踪会在转头时保持声源的方向。")
-    val items = if (spatial.calibrationMode) listOf("instructions", "start", "cancel") else listOf("calibrate", "recenter")
+    val items = if (spatial.calibrationMode) listOf("instructions", "start", "cancel") else listOf("calibrate", "recenter", "aimPhone")
     miuixGroupedItems("headTracking", items, title = "头部追踪") { key ->
         when (key) {
             "instructions" -> Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -219,8 +219,10 @@ private fun LazyListScope.spatialSettings(state: PodsState, strings: Strings) {
             "cancel" -> RowItem("取消校准") { PodsService.spatialCancelCalibration() }
             "calibrate" -> RowItem(if (spatial.calibrated) "重新校准" else "三轴校准", enabled = ready && !tracking) { PodsService.spatialBeginCalibration() }
             "recenter" -> RowItem("正视手机并回中", enabled = spatial.nativeActive && !spatial.trackingStarting) { PodsService.spatialRecenter() }
+            "aimPhone" -> ToggleRow("声场对准手机", "", spatial.phoneAnchored, enabled = spatial.nativeActive && !spatial.trackingStarting) { PodsService.spatialAnchorPhone(it) }
         }
     }
+    if (spatial.phoneAnchored) miuixFootnote("aimPhoneHelp", "声场固定在手机所在方向：转动手机时跟随，转动头部时声源不动。挪动手机后请重新对准。")
     if (!spatial.calibrated) miuixFootnote("calibrationHelp", "首次使用头部追踪前，请先完成三轴校准。")
     if (spatial.notice.isNotBlank()) miuixFootnote("spatialNotice", spatial.notice.resolve(strings))
 }

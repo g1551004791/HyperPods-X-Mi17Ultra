@@ -8,7 +8,13 @@ import android.os.*
 import com.hyper.podsrx.R
 import com.hyper.podsrx.hook.BluetoothAudioWire
 import com.hyper.podsrx.hook.DiagnosticLog
+import com.hyper.podsrx.hook.PhoneAnchor
+import com.hyper.podsrx.hook.PoseDriftCompensator
 import com.hyper.podsrx.hook.SpatialWire
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import com.hyper.podsrx.i18n.Strings
 import com.hyper.podsrx.i18n.UiText
 import com.hyper.podsrx.i18n.stringResolver
@@ -41,6 +47,8 @@ data class SpatialState(
     ,val trackingRequested:Boolean=false,val trackingStarting:Boolean=false,val stopping:Boolean=false
     ,val calibrationMode:Boolean=false,val calibrationPreparing:Boolean=false,val notice: UiText = text("")
     ,val modeChanging:Boolean=false,val requestedMode:SpatialMode?=null
+    /** "Aim at phone": the hub pins the sound stage to the phone's heading. */
+    ,val phoneAnchored:Boolean=false
 ){
     val mode:SpatialMode? get()=when {
         !bridge -> null
@@ -101,6 +109,7 @@ class SpatialAudio(
     private var resumeTrackingAfterReadback = false
     /** Last mode the user picked in the app; HEAD_TRACKING is restored after any reconnect. */
     private val modePrefs=context.getSharedPreferences("spatial_mode",0)
+    private val phoneAnchoredPref get()=modePrefs.getBoolean("phone_anchored",false)
     @Volatile private var forwardedAt=0L
     private var playbackJob:Job?=null
     private var session=0L
@@ -110,8 +119,39 @@ class SpatialAudio(
     private var sequence=0L
     private var calibration=MotionCalibration()
     private var matrix:List<Double>?=null
-    private var neutral:Quaternion?=null
+    /** Where the head was when tracking began, pulled toward the present over ~60s (see PoseDriftCompensator). */
+    private var referenceOrigin:Quaternion?=null
+    private val drift=PoseDriftCompensator()
+    /** "Aim at phone": the stage follows the phone's heading. Shared class with the hub. */
+    private val phoneAnchor=PhoneAnchor()
+    private var observingPhone=false
+    private val sensorManager get()=context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    /** Feeds the shared anchor while the app is alive and poses are produced here. */
+    private val phoneSensor=object:SensorEventListener{
+        override fun onSensorChanged(event:SensorEvent){
+            if(event.sensor.type!=Sensor.TYPE_ROTATION_VECTOR)return
+            val v=event.values
+            synchronized(this@SpatialAudio){phoneAnchor.onRotationVector(v[0].toDouble(),v[1].toDouble(),v[2].toDouble(),v[3].toDouble(),(event.timestamp/1_000_000.0))}
+        }
+        override fun onAccuracyChanged(sensor:Sensor,accuracy:Int){/* only heading differences are used */}
+    }
+    private fun observePhone(enabled:Boolean){
+        if(enabled==observingPhone)return
+        try{
+            val manager=sensorManager
+            if(enabled){
+                val sensor=manager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?:return
+                manager.registerListener(phoneSensor,sensor,SensorManager.SENSOR_DELAY_GAME)
+                observingPhone=true
+            }else{
+                manager?.unregisterListener(phoneSensor)
+                observingPhone=false
+            }
+        }catch(error:RuntimeException){DiagnosticLog.w("HyperPods-X","Phone heading sensor unavailable",error)}
+    }
     private var latest:Quaternion?=null
+    /** Newest computed stage vector and when it was captured; fed to the bridge at once on START. */
+    private var lastPose:Pair<Long,List<Double>>?=null
     @Volatile private var latestAt=0L
     private var lastUi=0L
     private var rateAt=0L
@@ -123,6 +163,19 @@ class SpatialAudio(
     private fun state(block:(SpatialState)->SpatialState){DeviceRepository.update{it.copy(spatial=block(it.spatial))}}
 
     fun start(){
+        // Surface the persisted "aim at phone" choice and re-arm the hub: the hub may have
+        // restarted since the toggle was set and owns the compass listener.
+        if (phoneAnchoredPref) {
+            state{it.copy(phoneAnchored=true)}
+            // This process produces the poses while it is alive, so the anchor must live here too;
+            // the hub needs telling as well in case it restarted since the toggle was set.
+            observePhone(true)
+            phoneAnchor.anchor()
+            scope.launch {
+                delay(2500) // let the hub handshake land first
+                PodsService.anchorToPhone(true)
+            }
+        }
         try {
             val audioChanges = IntentFilter(BluetoothAudioWire.READY).apply { addAction(BluetoothAudioWire.CHANGED) }
             context.registerReceiver(audioHostReady, audioChanges,
@@ -147,9 +200,6 @@ class SpatialAudio(
                 // A visible page or a running session follows the host as it moves; otherwise the
                 // route, the control channel and the pages ask for a refresh when it can change.
                 if(following())withTimeoutOrNull(followMs){wake.receive()} else wake.receive()
-                // A pending reconnect-resume waits on this same channel indirectly; re-signal so
-                // its own loop re-checks state after every refresh cycle too.
-                if(modePrefs.getBoolean("head_tracking",false)&&!active&&!forwarding)wake.trySend(Unit)
             }
         }
         // A session started from a native panel, with no page open, is followed as well.
@@ -314,17 +364,25 @@ class SpatialAudio(
                 ensureActive()
                 synchronized(this@SpatialAudio){
                     check(operation==generation&&active&&trackingRequested)
-                    neutral=latest
+                    // Start tracking from where the head is now.
+                    referenceOrigin=latest;drift.reset()
                 }
                 val result=request(SpatialWire.START,address=device.address)
                 ensureActive()
                 check(result.getBoolean("ok")){strings(R.string.tracking_enable_failed)}
+                // The host's watchdog drops the session if no pose lands within 800ms of START,
+                // and the sender only runs once forwarding is set. Nothing that can take time may
+                // sit between those two steps: set the flag first, then do the bookkeeping.
                 synchronized(this@SpatialAudio){
                     if(operation==generation&&active&&trackingRequested){
                         forwarding=true
-                        state{it.copy(nativeActive=true,trackingStarting=false,requestedMode=null)}
+                        // The session was just acknowledged but the earbuds may not report again
+                        // for a while when the head is still, and the host drops a session that
+                        // sees no pose within 800ms. Send the pose we already computed.
+                        lastPose?.let{poseQueue.trySend(it)}
                     }
                 }
+                state{it.copy(nativeActive=true,trackingStarting=false,requestedMode=null)}
                 refresh()
             }catch(error:TimeoutCancellationException){
                 synchronized(this@SpatialAudio){if(operation==generation)stopMotion(text(R.string.earbud_response_timeout))}
@@ -365,48 +423,60 @@ class SpatialAudio(
         if(!DeviceRepository.state.value.connected){DeviceRepository.message(R.string.connect_and_wear_both);return}
         DeviceRepository.update{it.copy(message="",messageCode=0,messageControl=null,messageText=text(""))}
         loadCalibration();active=true;session++;val generation=session
-        neutral=null;latest=null;latestAt=0;poses=0;packets=0;rawSaved=0;rateAt=SystemClock.elapsedRealtime();rateCount=0;services.clear()
+        referenceOrigin=null;drift.reset();lastPose=null;latest=null;latestAt=0;poses=0;packets=0;rawSaved=0;rateAt=SystemClock.elapsedRealtime();rateCount=0;services.clear()
         File(context.filesDir,"motion-sample.bin").delete()
         state{it.copy(motionActive=true,motionStatus=strings(R.string.subscribing_motion),packets=0,poses=0,rate=0,vector=emptyList(),collecting=false,acknowledgedService=-1,acknowledgementError=0,sensorServices="",ownershipStatus=strings(R.string.not_requested))}
         motionJob=scope.launch {
             val route=request(SpatialWire.QUERY)
             if(!route.getBoolean("route")||audio.mode!=AudioManager.MODE_NORMAL){stopMotion(text(R.string.select_earbuds_and_end_call));return@launch}
-            for(setup in MotionCodec.rtBuddySetup()){
-                if(!active||session!=generation)return@launch
-                write(setup);delay(150)
-            }
-            delay(800)
-            state{it.copy(motionStatus=strings(R.string.reading_sensor_services))}
-            if(!write(MotionCodec.descriptorRequest(++requestSequence))){stopMotion(text(R.string.sensor_discovery_failed));return@launch}
-            delay(2000)
-            ownershipBefore=DeviceRepository.state.value.controls[6]?.firstOrNull()?.takeIf{it in 0..1}
-            if (ownershipBefore != 1 && (ownershipBefore == 0 || !usesNativeControl())) {
-                state{it.copy(motionStatus=strings(R.string.requesting_control_session),ownershipStatus=strings(R.string.requesting))}
-                synchronized(this@SpatialAudio){
+            // The hub keeps the earbuds' motion subscription alive while it owns the stream
+            // and relays every report here untouched. Re-running the RTBuddy handshake on a
+            // live stream resets it (the host's watchdog drops a session that sees no pose
+            // for 800ms), so if reports are already arriving keep them instead.
+            val reused=withTimeoutOrNull(700){
+                while(poses<2)delay(30)
+                true
+            }?:false
+            if(reused){
+                DeviceRepository.log(strings(R.string.motion_subscription_request, scope.isActive)+" · reuse")
+            }else{
+                for(setup in MotionCodec.rtBuddySetup()){
                     if(!active||session!=generation)return@launch
-                    ownershipTouched=write(Aacp.control(6,listOf(1)))
+                    write(setup);delay(150)
                 }
-                delay(1200)
-                val owns=DeviceRepository.state.value.controls[6]?.firstOrNull()==1
-                state{it.copy(ownershipStatus=if(owns)strings(R.string.earbuds_confirmed)else strings(R.string.requested_unconfirmed))}
-                write(MotionCodec.descriptorRequest(++requestSequence));delay(1800)
-            } else if (ownershipBefore == 1) state { it.copy(ownershipStatus = strings(R.string.control_session_owned)) }
-            val discovered=services.values.filter{it.name.equals("devmotion6",true)}.map{it.id}
-            val candidates=if(discovered.isNotEmpty())discovered else listOf(15,16,14,6)
-            // First pass waits 4s per candidate; a failed pass retries quickly so an
-            // auto-resume right after (re)connect does not sit on a stale candidate.
-            for(round in 0..1){
-                for(candidate in candidates){
-                    if(!active||session!=generation)return@launch
-                    profileService=candidate
-                    state{it.copy(motionStatus=strings(R.string.subscribing_motion_service, candidate),acknowledgedService=-1,acknowledgementError=0)}
-                    if(!write(MotionCodec.subscription(candidate,20000,++requestSequence))){stopMotion(text(R.string.motion_subscription_failed));return@launch}
-                    delay(if(round==0)4000L else 800L)
+                delay(800)
+                state{it.copy(motionStatus=strings(R.string.reading_sensor_services))}
+                if(!write(MotionCodec.descriptorRequest(++requestSequence))){stopMotion(text(R.string.sensor_discovery_failed));return@launch}
+                delay(2000)
+                ownershipBefore=DeviceRepository.state.value.controls[6]?.firstOrNull()?.takeIf{it in 0..1}
+                if (ownershipBefore != 1 && (ownershipBefore == 0 || !usesNativeControl())) {
+                    state{it.copy(motionStatus=strings(R.string.requesting_control_session),ownershipStatus=strings(R.string.requesting))}
+                    synchronized(this@SpatialAudio){
+                        if(!active||session!=generation)return@launch
+                        ownershipTouched=write(Aacp.control(6,listOf(1)))
+                    }
+                    delay(1200)
+                    val owns=DeviceRepository.state.value.controls[6]?.firstOrNull()==1
+                    state{it.copy(ownershipStatus=if(owns)strings(R.string.earbuds_confirmed)else strings(R.string.requested_unconfirmed))}
+                    write(MotionCodec.descriptorRequest(++requestSequence));delay(1800)
+                } else if (ownershipBefore == 1) state { it.copy(ownershipStatus = strings(R.string.control_session_owned)) }
+                val discovered=services.values.filter{it.name.equals("devmotion6",true)}.map{it.id}
+                val candidates=if(discovered.isNotEmpty())discovered else listOf(15,16,14,6)
+                // First pass waits 4s per candidate; a failed pass retries quickly so an
+                // auto-resume right after (re)connect does not sit on a stale candidate.
+                for(round in 0..1){
+                    for(candidate in candidates){
+                        if(!active||session!=generation)return@launch
+                        profileService=candidate
+                        state{it.copy(motionStatus=strings(R.string.subscribing_motion_service, candidate),acknowledgedService=-1,acknowledgementError=0)}
+                        if(!write(MotionCodec.subscription(candidate,20000,++requestSequence))){stopMotion(text(R.string.motion_subscription_failed));return@launch}
+                        delay(if(round==0)4000L else 800L)
+                        if(poses>0)break
+                        write(MotionCodec.subscription(candidate,0,++requestSequence))
+                    }
                     if(poses>0)break
-                    write(MotionCodec.subscription(candidate,0,++requestSequence))
+                    if(round==0)state{it.copy(motionStatus=strings(R.string.resuming_head_tracking))}
                 }
-                if(poses>0)break
-                if(round==0)state{it.copy(motionStatus=strings(R.string.resuming_head_tracking))}
             }
             if(poses==0){stopMotion(text(R.string.quaternion_missing));return@launch}
             while(active&&session==generation){
@@ -461,13 +531,30 @@ class SpatialAudio(
     @Synchronized fun onMotion(event:Event.Motion){
         if(!active)return
         val now=SystemClock.elapsedRealtime();poses++;rateCount++
+        if(event.service>0)profileService=event.service
         latest=event.orientation;latestAt=now
-        if(neutral==null)neutral=event.orientation
+        if(referenceOrigin==null){
+            // First pose of a session: it becomes the reference, with no drift accumulated yet.
+            referenceOrigin=event.orientation;drift.reset()
+            drift.setInput(now.toDouble(),event.orientation.x,event.orientation.y,event.orientation.z,event.orientation.w)
+        }
         if(DeviceRepository.state.value.spatial.collecting)calibration.sample(event.orientation)
-        val raw=(neutral!!.inverse()*event.orientation).rotationVector()
-        val calibrated = matrix?.let{MotionCalibration.apply(it,raw)}
-        val v = calibrated?.let { MotionCalibration.toHeadToStage(it) } ?: raw
-        if(forwarding&&calibrated!=null)poseQueue.trySend(now to v)
+        drift.setInput(now.toDouble(),event.orientation.x,event.orientation.y,event.orientation.z,event.orientation.w)
+        val d=drift.getOutput()
+        val reference=referenceOrigin!!*Quaternion(d[0],d[1],d[2],d[3])
+        val raw=(reference.inverse()*event.orientation).rotationVector()
+        val calibrated0 = matrix?.let{MotionCalibration.apply(it,raw)}
+        var v:List<Double>?=null
+        if(calibrated0!=null){
+            val hid=calibrated0.toDoubleArray()
+            phoneAnchor.apply(hid)
+            v=MotionCalibration.toHeadToStage(hid.toList())
+        }else v=raw
+        val calibrated=calibrated0
+        if(calibrated!=null){
+            lastPose=now to v
+            if(forwarding)poseQueue.trySend(now to v)
+        }
         if(now-lastUi>200){
             lastUi=now
             state{it.copy(packets=packets,poses=poses,rate=(rateCount*1000/(now-rateAt).coerceAtLeast(1)).toInt(),vector=v,
@@ -499,9 +586,20 @@ class SpatialAudio(
         }
         DeviceRepository.saveDiagnostics()
     }
+    /** Toggles "aim at phone": the hub pins the stage to the phone's heading. Persisted here so
+     *  the UI can show the state before the hub answers, and re-pushed to the hub on connect. */
+    @Synchronized fun setPhoneAnchored(enabled:Boolean){
+        modePrefs.edit().putBoolean("phone_anchored",enabled).apply()
+        if(enabled){observePhone(true);phoneAnchor.anchor()}else{phoneAnchor.release();observePhone(false)}
+        state{it.copy(phoneAnchored=enabled)}
+        // The hub has its own anchor for when this app is gone.
+        PodsService.anchorToPhone(enabled)
+    }
+
     @Synchronized fun recenter(){
         if(!forwarding||SystemClock.elapsedRealtime()-latestAt>250)return
-        neutral=latest
+        // The current pose becomes "straight ahead", and drift is measured from it afresh.
+        referenceOrigin=latest;drift.reset()
         notice(text(R.string.recentered))
     }
     fun forwarding(enabled:Boolean){scope.launch{
@@ -527,15 +625,20 @@ class SpatialAudio(
         // once the route and renderer report ready. A manual OFF clears the preference.
         if (modePrefs.getBoolean("head_tracking", false)) {
             val cleanup = cleanupJob
+            val openedSession = session
             scope.launch {
                 cleanup?.join()
-                // The A2DP route can lag the control channel by a minute or more after a drop.
-                // Wait on the wake channel with a bounded poll fallback: every refresh trigger
-                // (audio-host broadcast, ACL/A2DP change, page open) advances us instantly.
+                // A settings readback on (re)connect tears the motion session down and brings
+                // the control channel straight back with a new session number. Racing it got
+                // the fresh subscription cancelled moments after it started, and nothing ran
+                // again. So follow the session: whenever it changes, start the wait over.
+                var stable = openedSession
                 withTimeoutOrNull(180000) {
                     while (isActive) {
                         val state = DeviceRepository.state.value
-                        if (state.connected && state.spatial.available) break
+                        val settled = session == stable && !finishing && cleanupJob?.isActive != true
+                        if (state.connected && state.spatial.available && settled) break
+                        if (session != stable) stable = session
                         withTimeoutOrNull(3000) { wake.receive() }
                     }
                 }
@@ -543,6 +646,7 @@ class SpatialAudio(
                     if (modePrefs.getBoolean("head_tracking", false)
                         && DeviceRepository.state.value.connected
                         && DeviceRepository.state.value.spatial.available
+                        && !finishing
                         && !active && !trackingRequested && !forwarding) {
                         startTracking()
                     }
@@ -651,6 +755,7 @@ class SpatialAudio(
         finally{withContext(NonCancellable){request(SpatialWire.STOP)};selfTesting=false;state{it.copy(selfTesting=false)};refresh()}
     }}
     fun close(){
+        observePhone(false)
         if (observingAudioHost) {
             observingAudioHost = false
             try {

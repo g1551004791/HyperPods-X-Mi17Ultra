@@ -43,11 +43,14 @@ class PodsService: Service() {
         fun refreshHubDiagnostics(){instance?.hubClient?.refreshDiagnostics()}
         /** Pushes calibration / head-tracking choice to the hub's motion engine. */
         fun refreshMotionConfig(){instance?.hubClient?.refreshMotionConfig()}
+        /** "Aim at phone": pin the sound stage to the phone's heading, or release it. */
+        fun anchorToPhone(enabled:Boolean){instance?.hubClient?.anchorToPhone(enabled)}
         suspend fun setAlias(address: String, name: String): Boolean = instance?.hubClient?.setAlias(address, name) ?: false
         fun spatialBeginCalibration(){instance?.spatial?.beginCalibration()}
         fun spatialCancelCalibration(){instance?.spatial?.cancelCalibration()}
         fun spatialCalibrate(){instance?.spatial?.calibrate()}
         fun spatialRecenter(){instance?.spatial?.recenter()}
+        fun spatialAnchorPhone(enabled:Boolean){instance?.spatial?.setPhoneAnchored(enabled)}
         fun spatialMode(mode:SpatialMode){instance?.spatial?.selectMode(mode)?:DeviceRepository.message(R.string.connect_earbuds_first)}
         fun earAutomationChanged(){instance?.earDetection?.preferenceChanged()}
         fun reconnect() {instance?.control?.reconnectNow()?:DeviceRepository.start()}

@@ -2,6 +2,12 @@ package com.hyper.podsrx.hook;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -24,6 +30,8 @@ final class MotionHost {
     private static final byte[] AACP_HEADER = {4, 0, 4, 0};
 
     private final SpatialLink spatialLink;
+    private final Context context;
+    private final Handler main = new Handler(Looper.getMainLooper());
     /**
      * The hub's own private preferences. LSPosed remote preferences are read-only in the host
      * process, so the inputs the app hands over are persisted here to survive a hub restart.
@@ -38,13 +46,37 @@ final class MotionHost {
     private boolean requested;
     private boolean forwarding;
 
+    // "Aim at phone" and drift compensation share their math with the app through PhoneAnchor
+    // and PoseDriftCompensator (ports of Android's libheadtracking), so the stage does not
+    // jump when the hub takes over from the app.
+    private final PhoneAnchor phone = new PhoneAnchor();
+    /** Pulls the head's reference pose back toward the current one over ~60s. */
+    private final PoseDriftCompensator drift = new PoseDriftCompensator();
+    /** Head orientation at the reference the drift compensator is measured from. */
+
+    private SensorManager sensors;
+    private Sensor rotationSensor;
+    private final float[] rotationMatrix = new float[9];
+
+    private final SensorEventListener sensorListener = new SensorEventListener() {
+        @Override public void onSensorChanged(SensorEvent event) {
+            if (event.sensor.getType() != Sensor.TYPE_ROTATION_VECTOR) return;
+            // The rotation vector IS the device-to-world quaternion: (x*sin, y*sin, z*sin, cos).
+            float[] v = event.values;
+            synchronized (MotionHost.this) {
+                phone.onRotationVector(v[0], v[1], v[2], v[3], event.timestamp / 1_000_000L);
+            }
+        }
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { /* only differences are used */ }
+    };
+
     // Decode state.
-    private double[] neutral;
     private long lastPoseAt;
     private int poses;
     private long poseSequence = 100;
 
     MotionHost(Context context, SpatialLink spatialLink) {
+        this.context = context;
         this.spatialLink = spatialLink;
         config = context.getSharedPreferences("hyperpods_motion", Context.MODE_PRIVATE);
     }
@@ -59,7 +91,6 @@ final class MotionHost {
         this.matrixRaw = matrixRaw;
         matrix = matrixRaw == null ? null : parseMatrix(matrixRaw);
         requested = headTracking && matrix != null;
-        neutral = null;
         // Persist into the hub's own preferences so a hub restart recovers without the app.
         if (config != null) {
             config.edit()
@@ -80,10 +111,46 @@ final class MotionHost {
         matrixRaw = raw;
         matrix = raw == null ? null : parseMatrix(raw);
         requested = wanted && matrix != null;
-        neutral = null;
         HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "reload from prefs: wanted=" + wanted
             + " matrix=" + (raw != null ? "present" : "absent") + " owns=" + requested);
         if (!requested) stopForwardingNow();
+    }
+
+    /**
+     * Starts or stops pinning the sound stage to the phone's heading. The head is re-anchored
+     * at the same moment so the stage lands on the phone rather than jumping to it.
+     */
+    synchronized void anchorToPhone(boolean enabled) {
+        if (enabled) {
+            if (!phone.anchored()) startPhoneSensor();
+            phone.anchor();
+        } else {
+            if (phone.anchored()) stopPhoneSensor();
+            phone.release();
+        }
+        config.edit().putBoolean("phone_anchored", phone.anchored()).apply();
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "phone anchor " + (phone.anchored() ? "on" : "off"));
+    }
+
+    synchronized boolean phoneAnchored() { return phone.anchored(); }
+
+    private void startPhoneSensor() {
+        if (sensors == null) sensors = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
+        if (sensors == null) return;
+        if (rotationSensor == null) rotationSensor = sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+        if (rotationSensor != null) sensors.registerListener(sensorListener, rotationSensor, SensorManager.SENSOR_DELAY_GAME, main);
+    }
+
+    private void stopPhoneSensor() {
+        if (sensors != null) sensors.unregisterListener(sensorListener);
+    }
+
+    /** Restores "aim at phone" after a hub restart. The anchor is re-taken once the phone is at rest. */
+    synchronized void restorePhoneAnchor() {
+        if (!config.getBoolean("phone_anchored", false)) return;
+        startPhoneSensor();
+        phone.anchor();
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "phone anchor restored, awaiting heading");
     }
 
     /** True when the hub should own the pose stream right now. */
@@ -103,14 +170,37 @@ final class MotionHost {
         poses++;
         long now = SystemClock.elapsedRealtime();
         lastPoseAt = now;
-        if (neutral == null) neutral = quaternion;
-        double[] raw = rotationVector(multiply(conjugate(neutral), quaternion));
+        // The stage is measured from a reference pose: where the head was when tracking began,
+        // pulled toward the present by the drift compensator. A gyroscope with no magnetometer
+        // accumulates yaw error, and that slow pull is what keeps "straight ahead" from
+        // wandering off over a long session.
+        if (referenceOrigin == null) setReference(quaternion, now);
+        drift.setInput(now, quaternion[0], quaternion[1], quaternion[2], quaternion[3]);
+        double[] reference = multiply(referenceOrigin, drift.getOutput());
+        double[] raw = rotationVector(multiply(conjugate(reference), quaternion));
         double[] calibrated = applyMatrix(matrix, raw);
+        phone.apply(calibrated);
         double[] vector = toHeadToStage(calibrated);
         if (forwarding && address != null) {
             spatialLink.pose(address, vector, now, ++poseSequence);
         }
         return true;
+    }
+
+    /** Head orientation the reference is built from; null until the first pose of a session. */
+    private double[] referenceOrigin;
+
+    /** Makes {@code orientation} the reference with no drift accumulated yet. */
+    private void setReference(double[] orientation, long now) {
+        referenceOrigin = orientation;
+        drift.reset();
+        drift.setInput(now, orientation[0], orientation[1], orientation[2], orientation[3]);
+    }
+
+    /** Forgets the reference; the next pose becomes it. Used whenever tracking restarts. */
+    private synchronized void clearReference() {
+        referenceOrigin = null;
+        drift.reset();
     }
 
     /** Starts hub-owned forwarding: fixed spatial on, then the pose bridge session. */
@@ -119,7 +209,10 @@ final class MotionHost {
         this.address = address;
         if (!forwarding) {
             forwarding = spatialLink.startTracking(address);
-            neutral = null; // re-anchor on session start, like the app does
+            // Anchor on the next pose, as the app does when it starts tracking. The app cannot
+            // hand over its reference when it dies (it gets no chance to send anything), and
+            // the hub starts from where the head is now.
+            clearReference();
             HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "session started=" + forwarding);
         }
     }

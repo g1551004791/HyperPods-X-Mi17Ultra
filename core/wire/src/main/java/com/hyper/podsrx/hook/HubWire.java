@@ -48,7 +48,7 @@ public final class HubWire {
     // app -> hub
     public static final int HELLO = 1, PUSH_CONTROL = 2, PUSH_KEYS = 3, REQUEST_POPUP = 4,
         GET_STATE = 5, GET_DIAGNOSTICS = 6, SET_ALIAS = 7, AACP_ROUTE = 8, WRITE_AACP = 9,
-        RESTART_AACP = 10, CONFIG_MOTION = 11;
+        RESTART_AACP = 10, CONFIG_MOTION = 11, ANCHOR_PHONE = 12;
     /** Only an explicit DIRECT reply permits an app-owned socket. */
     public static final int AACP_WAIT = 0, AACP_DIRECT = 1;
     public static final int MAX_AACP_PACKET = 4096;

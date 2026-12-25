@@ -300,6 +300,16 @@ final class NativeAacpHost {
             HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "takeover deferred: no AACP socket yet");
             return;
         }
+        // The earbuds keep the previous owner's subscription running after that process dies:
+        // every report still reaches this relay. Adopt the live stream as-is instead of
+        // resetting it with a fresh handshake (which used to cost the first seconds).
+        if (motion.sincePose() < 500 && motion.poses() > 0) {
+            HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "reports already flowing, adopting stream");
+            setupStep = MOTION_SETUP.size();
+            motion.startForwarding(address);
+            motionHandler.postDelayed(this::watchMotion, MOTION_STALE_MS);
+            return;
+        }
         setupStep = 0;
         motionServiceIndex = 0;
         motionHandler.post(this::advanceMotionSetup);

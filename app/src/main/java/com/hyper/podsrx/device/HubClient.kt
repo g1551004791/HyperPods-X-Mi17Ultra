@@ -227,6 +227,15 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) :
         DeviceRepository.update{it.copy(hub=null,hubStatus=text(R.string.hub_disconnected))}
     }
 
+    /** Pins the sound stage to the phone's heading ("aim at phone"), or releases it. */
+    fun anchorToPhone(enabled: Boolean) {
+        val binder = hub ?: return
+        scope.launch {
+            val request = Bundle().apply { putBoolean("enabled", enabled) }
+            runCatching { transact(binder, HubWire.ANCHOR_PHONE, request) }
+        }
+    }
+
     /**
      * Pushes a new calibration or head-tracking choice to the hub's motion engine while the app
      * stays connected. One binder transact; never re-runs the handshake, so the live control
