@@ -7,9 +7,11 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import com.hyper.podsrx.protocol.Aacp;
 import com.hyper.podsrx.protocol.AacpReports;
 import com.hyper.podsrx.protocol.MotionCodec;
+import android.util.Log;
 import java.io.InputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -31,6 +33,11 @@ final class NativeAacpHost {
     private Link link;
     private long sequence;
     private volatile boolean closed;
+    /** Hub-owned head tracking: decodes poses here when the app is not forwarding. */
+    private MotionHost motion;
+    /** Which RTBuddy setup step the hub-owned subscription has queued; -1 = not tracking. */
+    private int setupStep = -1;
+    private int motionService = 0;
 
     private static final class Link {
         final BluetoothSocket socket;
@@ -229,7 +236,125 @@ final class NativeAacpHost {
             link.confirmed = true;
             DiagnosticLog.i(TAG, "Attached to HyperOS native AACP");
         }
-        for (byte[] report : reports) send(true, report);
+        for (byte[] report : reports) {
+            if (motion != null && motion.onAacpReport(report) && setupStep >= 0
+                && motion.ownsTracking() && motionStalled()) {
+                // Hub-owned session: re-send the subscription periodically when the earbuds
+                // stopped reporting (service changed after reconnect).
+                if (setupStep == MOTION_SETUP.size()) writeMotionSetup();
+            }
+            send(true, report);
+        }
+    }
+
+    /** True when a hub-owned subscription produced no pose yet (earbuds still negotiating). */
+    private boolean motionStalled() {
+        return motion.poses() == 0;
+    }
+    private void writeMotionSetup() {
+        try {
+            byte[] packet = MOTION_SETUP.get(setupStep % MOTION_SETUP.size());
+            if (!writeDirect(packet)) return;
+            setupStep++;
+        } catch (RuntimeException error) {
+            DiagnosticLog.w(TAG, "Hub motion setup failed", error);
+        }
+    }
+
+    /** Writes one raw packet to the earbuds' socket, bypassing the app subscriber path. */
+    private synchronized boolean writeDirect(byte[] packet) {
+        if (closed || link == null || !link.socket.isConnected()) return false;
+        try {
+            OutputStream output = link.socket.getOutputStream();
+            synchronized (output) {
+                output.write(packet);
+                output.flush();
+            }
+            return true;
+        } catch (IOException error) {
+            DiagnosticLog.w(TAG, "Hub motion write failed", error);
+            return false;
+        }
+    }
+
+    /** Wires the hub-owned motion engine; called from the hub installer. */
+    synchronized void attachMotion(MotionHost host) {
+        motion = host;
+    }
+
+    private final Handler motionHandler = new Handler(Looper.getMainLooper());
+
+    /**
+     * Called when the spatial route became ready: run the RTBuddy handshake (four setup frames
+     * 150ms apart, mirroring the app), then open the pose session. The earbuds only start
+     * streaming motion once every step has landed.
+     */
+    synchronized void motionRouteReady() {
+        if (closed || motion == null || !motion.ownsTracking()) return;
+        if (setupStep >= 0) return; // handshake already running or done
+        setupStep = 0;
+        motionServiceIndex = 0;
+        motionHandler.post(this::advanceMotionSetup);
+    }
+
+    private synchronized void advanceMotionSetup() {
+        if (closed || setupStep < 0 || setupStep >= MOTION_SETUP.size()) return;
+        if (!writeDirect(MOTION_SETUP.get(setupStep))) {
+            HyperPodsModule.frameworkLog(Log.WARN, "HyperPods-Motion", "setup step " + setupStep + " write failed");
+            setupStep = -1;
+            return;
+        }
+        setupStep++;
+        if (setupStep < MOTION_SETUP.size()) {
+            motionHandler.postDelayed(this::advanceMotionSetup, 150);
+            return;
+        }
+        // Setup frames done: ask for the service descriptors, then subscribe to the fused
+        // motion service. The earbuds only stream poses after the subscription lands.
+        // devmotion6 was service id 16 on the verified AirPods Pro 3; 15/14/6 are the
+        // fallbacks the app tries, so walk them the same way if 16 stays silent.
+        motionHandler.postDelayed(() -> { synchronized(this) { if (setupStep >= 0) writeDirect(MotionCodec.INSTANCE.descriptorRequest(++motionSequence)); } }, 800);
+        motionHandler.postDelayed(this::subscribeMotion, 2000);
+    }
+
+    private int motionSequence = 256;
+    private int motionServiceIndex;
+
+    /** Subscribes to the fused motion service; advances to the next candidate when no pose arrives. */
+    private synchronized void subscribeMotion() {
+        if (closed || setupStep < 0) return;
+        int service = MOTION_SERVICES[motionServiceIndex];
+        writeDirect(MotionCodec.INSTANCE.subscription(service, 20000, ++motionSequence));
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "subscribed service " + service);
+        int before = motion == null ? 0 : motion.poses();
+        motionHandler.postDelayed(() -> {
+            synchronized (this) {
+                if (closed || setupStep < 0) return;
+                boolean arrived = motion != null && motion.poses() > before;
+                if (arrived) {
+                    HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "poses flowing from service " + service);
+                    if (motion != null) motion.startForwarding(address);
+                    return;
+                }
+                writeDirect(MotionCodec.INSTANCE.subscription(service, 0, ++motionSequence));
+                if (motionServiceIndex + 1 < MOTION_SERVICES.length) {
+                    motionServiceIndex++;
+                    motionHandler.postDelayed(this::subscribeMotion, 300);
+                } else {
+                    HyperPodsModule.frameworkLog(Log.WARN, "HyperPods-Motion", "no motion service answered");
+                    setupStep = -1;
+                }
+            }
+        }, 4000);
+    }
+
+    private static final int[] MOTION_SERVICES = {16, 15, 14, 6};
+
+    /** Called when tracking must stop (app took over, mode changed, earbuds gone). */
+    synchronized void motionRouteLost() {
+        setupStep = -1;
+        motionHandler.removeCallbacksAndMessages(null);
+        if (motion != null) motion.stopForwardingNow();
     }
 
     private synchronized InputStream wrap(BluetoothSocket socket, InputStream source) {

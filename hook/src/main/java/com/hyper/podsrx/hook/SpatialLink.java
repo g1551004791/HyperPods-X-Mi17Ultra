@@ -5,11 +5,13 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import android.util.Log;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,6 +35,8 @@ final class SpatialLink {
         return thread;
     });
     private volatile IBinder host;
+    /** The hub's own binder; identifies the hub-owned tracking session to SpatialHost. */
+    private final IBinder hubToken = new Binder();
 
     SpatialLink(Context context, Handler main) {
         this.context = context;
@@ -82,6 +86,50 @@ final class SpatialLink {
         request.putBoolean("enabled", enabled);
         Bundle answer = request(SpatialWire.FIXED, request);
         return answer != null && answer.getBoolean("ok");
+    }
+
+    /** Starts a hub-owned tracking session: fixed on first, then the pose bridge. */
+    boolean startTracking(String address) {
+        Bundle fixed = new Bundle();
+        fixed.putString("address", address);
+        fixed.putBoolean("enabled", true);
+        Bundle answer = request(SpatialWire.FIXED, fixed);
+        if (answer == null || !answer.getBoolean("ok")) {
+            HyperPodsModule.frameworkLog(Log.WARN, "HyperPods-Motion", "hub FIXED failed: " + (answer == null ? "no host" : answer.getString("status", "?")));
+            return false;
+        }
+        Bundle start = new Bundle();
+        start.putString("address", address);
+        // SpatialHost requires a session owner binder; the hub itself is the owner.
+        start.putBinder("client", hubToken);
+        Bundle started = request(SpatialWire.START, start);
+        boolean ok = started != null && started.getBoolean("ok");
+        if (!ok) HyperPodsModule.frameworkLog(Log.WARN, "HyperPods-Motion", "hub START failed: " + (started == null ? "no host" : started.getString("status", "?")));
+        return ok;
+    }
+
+    void stopTracking(String address) {
+        Bundle request = new Bundle();
+        request.putString("address", address);
+        request.putBinder("client", hubToken);
+        request(SpatialWire.STOP, request);
+    }
+
+    /** Submits one calibrated axis-angle vector from the hub motion engine.
+     * Fire-and-forget on the worker: called at up to 50Hz from the socket thread. */
+    void pose(String address, double[] vector, long captured, long sequence) {
+        float[] floats = new float[vector.length];
+        for (int i = 0; i < vector.length; i++) floats[i] = (float) vector[i];
+        run(() -> {
+            Bundle request = new Bundle();
+            request.putString("address", address);
+            request.putLong("captured", captured);
+            request.putLong("sequence", sequence);
+            request.putFloatArray("vector", floats);
+            request.putBinder("client", hubToken);
+            Bundle answer = request(SpatialWire.POSE, request);
+            if (answer != null && !answer.getBoolean("ok")) host = null;
+        });
     }
 
     private Bundle request(int operation, Bundle request) {

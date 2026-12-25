@@ -15,6 +15,8 @@ Changes specific to this fork (targeting **Xiaomi 17 Ultra, HyperOS 4 / Android 
 - Moved spatial audio control into the persistent `com.xiaomi.bluetooth` host (`SpatialLink`, `SpatialHost.hubBridge`, `HubHost.standaloneControl`), so Fixed/Off can still be toggled after the app exits
 - Synced the native Bluetooth settings spatial audio switch and the Device Hub card (`NativeAirPodsSpatialAdapter`, `BluetoothSettingsSpatialAdapter`, `HubReader`)
 - Fixed the mirrored left/right panning in dynamic head tracking (yaw negated in `Motion.kt`): turning left makes the right ear louder, turning right makes the left ear louder
+- **Head tracking moved into the persistent host** (`MotionHost`, the `NativeAacpHost` subscription state machine): pose decoding, calibration-matrix application and the RTBuddy subscription all run inside `com.xiaomi.bluetooth`, so head tracking keeps running after the app process is killed. The app only handles calibration and configuration, handing the matrix and the tracking choice to the host through the HELLO handshake
+- **Head tracking auto-resumes after a reconnect**: the choice is persisted and restored after a reconnect or cold start; the host watches ACL connections and claims the active device with `setActiveDevice` before the system's lazy-active path, bringing drop-to-recovery down to about 2.7s (upstream: about 63s and a manual re-enable)
 - Added Xiaomi 17 Pro Max / 17 Ultra build IDs to the `CodecInjector` allowlist
 
 All other code is unchanged from upstream.
@@ -95,6 +97,25 @@ If you encounter connection or popup issues, generate a diagnostic bundle (ZIP) 
 - **Apple Ecosystem Features**: Apple Find My, firmware updates, and Personalized Spatial Audio profile import are not supported.
 - **Head Tracking**: Long-duration drift compensation is still under active refinement.
 
+## Uninstalling
+
+Everything the module does is in-memory injection: no `/system` edits, no partition flashes, no Magisk module. Three steps return the phone to stock:
+
+1. **Disable the module**: LSPosed manager → Modules → HyperPods-X → turn off the enable switch.
+2. **Uninstall the app**: Settings → Apps → HyperPods-X → Uninstall (or `adb uninstall com.hyper.podsrx`).
+3. **Restart the scoped processes** so the system processes drop the injected code: the simplest way is a reboot; otherwise toggle Bluetooth off and on (covers `com.android.bluetooth` and `com.xiaomi.bluetooth`), then use LSPosed's "Restart scope" for SystemUI / MiLink / Security Center.
+
+> If you only do step 2, popups and head tracking keep working until those processes restart. That is how LSPosed injection works, not a leftover.
+
+What remains after uninstalling:
+
+| Component | After uninstall | Leftover |
+|---|---|---|
+| All hooks (popups / head tracking / spatial audio / cards) | Gone once the processes restart | None |
+| AAC-ELD encoder and Dolby render bridge | Gone with the process (in-memory, never written to disk) | None |
+| Calibration and configuration | Cleared with the APK | None |
+| Stock spatial audio switch | While running, the module migrates this switch under its own management; after uninstalling, turn it back on in the system Bluetooth details page | One migration flag, no functional effect |
+
 ---
 
 ## Building from Source
@@ -136,7 +157,7 @@ HyperPods-X/
 └── docs/            # Architecture specs, test reports, and technical documentation
 ```
 
-- **Privacy & Local Storage**: The app does not request internet permission. All earbud identity material and BLE decryption keys are stored locally and encrypted via Android Keystore.
+- **Privacy & Local Storage**: The app does not request internet permission. All earbud identity material and BLE decryption keys are stored locally and encrypted via Android Keystore. The head-tracking calibration matrix (three axis directions only, no personal data) is mirrored into the persistent Bluetooth host's private preferences so tracking survives without the app.
 
 ---
 

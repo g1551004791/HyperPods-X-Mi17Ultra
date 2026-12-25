@@ -224,6 +224,7 @@ class SpatialAudio(
             if (bridgeReady && !compatible &&
                 (forwarding || trackingRequested && DeviceRepository.state.value.spatial.compatible)) {
                 modePrefs.edit().putBoolean("head_tracking",false).apply()
+                PodsService.refreshMotionConfig()
                 stopMotion(text(R.string.system_spatial_disabled))
             } else if(forwarding&&!tracking){
                 stopMotion(text(R.string.tracking_stopped_restart))
@@ -241,6 +242,8 @@ class SpatialAudio(
     @Synchronized fun selectMode(mode:SpatialMode){
         resumeTrackingAfterReadback = false
         modePrefs.edit().putBoolean("head_tracking",mode==SpatialMode.HEAD_TRACKING).apply()
+        // The hub reads the persisted choice to decide whether to take over after the app dies.
+        FrameworkBridge.publish();PodsService.refreshMotionConfig()
         val device=DeviceRepository.state.value
         val current=device.spatial
         if(current.modeChanging||finishing||current.calibrationMode||selfTesting)return
@@ -274,7 +277,13 @@ class SpatialAudio(
     @Synchronized private fun loadCalibration(){
         if(DeviceRepository.state.value.spatial.calibrationMode)return
         val device=DeviceRepository.state.value
-        matrix=if(preferences.getString("address","")==device.address&&preferences.getString("model","")==device.model&&preferences.getString("firmware","")==device.firmware)
+        // Model and firmware are only cross-checked once the session has reported them: an
+        // auto-resume right after a cold start can run before the first identity report, and
+        // the matrix is tied to the earbuds' physical fit, not to when the phone learned them.
+        val savedAddress=preferences.getString("address","").orEmpty()
+        val modelOk=device.model.isBlank()||preferences.getString("model","")==device.model
+        val firmwareOk=device.firmware.isBlank()||preferences.getString("firmware","")==device.firmware
+        matrix=if(savedAddress==device.address&&modelOk&&firmwareOk)
             preferences.getString("matrix",null)?.split(",")?.mapNotNull{it.toDoubleOrNull()}?.takeIf{it.size==9&&it.all{v->v.isFinite()}} else null
         state{it.copy(calibrated=matrix!=null,calibrationStep=if(matrix!=null)3 else calibration.progress)}
     }
@@ -481,6 +490,8 @@ class SpatialAudio(
                 val d=DeviceRepository.state.value
                 preferences.edit().putString("address",d.address).putString("model",d.model).putString("firmware",d.firmware)
                     .putString("matrix",matrix!!.joinToString(",")).apply()
+                // Push the new matrix to the hub's motion engine right away.
+                FrameworkBridge.publish();PodsService.refreshMotionConfig()
             }
             state{it.copy(collecting=false,calibrationStep=calibration.progress,calibrated=matrix!=null)}
             if(replacement!=null)stopMotion(text(R.string.calibration_saved))

@@ -100,13 +100,27 @@ public final class HubBundles {
         public final PendingIntent popupCredential;
         /** Where native panel commands go. */
         public final PendingIntent controlTarget;
+        /**
+         * Hub-owned head tracking inputs. LSPosed remote preferences are only a daemon-pushed
+         * snapshot in the host, so they cannot carry a fresh calibration reliably; the handshake
+         * can. Null/false when the app has no calibration or the user turned tracking off.
+         */
+        public final String motionMatrix;
+        public final boolean headTracking;
 
         public Hello(int version, IBinder callback, String address, PendingIntent popupCredential, PendingIntent controlTarget) {
+            this(version, callback, address, popupCredential, controlTarget, null, false);
+        }
+
+        public Hello(int version, IBinder callback, String address, PendingIntent popupCredential,
+                     PendingIntent controlTarget, String motionMatrix, boolean headTracking) {
             this.version = version;
             this.callback = callback;
             this.address = address == null ? "" : address;
             this.popupCredential = popupCredential;
             this.controlTarget = controlTarget;
+            this.motionMatrix = motionMatrix;
+            this.headTracking = headTracking;
         }
 
         public Bundle toBundle() {
@@ -116,13 +130,16 @@ public final class HubBundles {
             out.putString("address", address);
             out.putParcelable("popupCredential", popupCredential);
             out.putParcelable("controlTarget", controlTarget);
+            out.putString("motionMatrix", motionMatrix);
+            out.putBoolean("headTracking", headTracking);
             return out;
         }
 
         public static Hello from(Bundle in) {
             return new Hello(in.getInt("version", 0), in.getBinder("callback"), in.getString("address"),
                 in.getParcelable("popupCredential", PendingIntent.class),
-                in.getParcelable("controlTarget", PendingIntent.class));
+                in.getParcelable("controlTarget", PendingIntent.class),
+                in.getString("motionMatrix"), in.getBoolean("headTracking", false));
         }
     }
 

@@ -519,7 +519,11 @@ final class SpatialHost extends Binder {
         int caller = Binder.getCallingUid();
         boolean hub = hubUid >= 0 && caller == hubUid;
         if (caller != appUid && !hub) throw new SecurityException("Unsupported caller");
-        if (hub && operation != SpatialWire.QUERY && operation != SpatialWire.FIXED)
+        // The hub may drive the whole tracking session itself: its motion engine decodes the
+        // earbuds' reports when the app is gone, so it needs the same verbs as the app.
+        if (hub && operation != SpatialWire.QUERY && operation != SpatialWire.FIXED
+                && operation != SpatialWire.START && operation != SpatialWire.POSE
+                && operation != SpatialWire.STOP)
             throw new SecurityException("Unsupported spatial request");
         data.enforceInterface(SpatialWire.DESCRIPTOR);
         Bundle request = data.readBundle(getClass().getClassLoader());

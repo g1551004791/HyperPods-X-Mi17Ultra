@@ -3,6 +3,7 @@ package com.hyper.podsrx.hook;
 import android.app.BroadcastOptions;
 import android.app.KeyguardManager;
 import android.app.PendingIntent;
+import android.util.Log;
 import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
@@ -81,6 +82,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
     final HubReader reader = HubReader.local(() -> this.state);
     private BroadcastReceiver receiver;
     private NativeAacpHost nativeAacp;
+    private MotionHost motion;
     private Object airCoreManager;
     private Method airCoreRetry;
     /** Reads and toggles the renderer in the Bluetooth audio process without the app. */
@@ -159,6 +161,13 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             DiagnosticLog.w(TAG, "Native AACP bridge unavailable", error);
         }
         host.spatialLink = new SpatialLink(context, host.main);
+        // Hub-owned head tracking: decodes motion reports on the hub so the pose stream
+        // survives the app process dying. Pose submission targets SpatialHost in the
+        // Bluetooth audio process via SpatialLink; the app still forwards its own poses
+        // when alive and keeps precedence through NativeAacpHost.subscribe().
+        host.motion = new MotionHost(context, host.spatialLink);
+        if (host.nativeAacp != null) host.nativeAacp.attachMotion(host.motion);
+        host.motion.attach();
         host.spatialReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent intent) {
                 if (host.closed || !ReloadLifecycle.isActive() || !BluetoothAudioWire.CHANGED.equals(intent.getAction())) return;
@@ -246,14 +255,22 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
     }
 
-    /**
-     * App-less path: fixed spatial is a renderer preference in the Bluetooth audio process, so
-     * the hub reads it, validates the request and writes it there. Head tracking stays with the
-     * app because its motion stream is driven from the app process.
-     */
+    /** App-less path: fixed spatial is a renderer preference in the Bluetooth audio process, so
+     * the hub reads it, validates the request and writes it there. With the motion engine below,
+     * head tracking no longer has to stay with the app: when the app is gone the hub decodes the
+     * earbuds' motion reports itself and feeds the same renderer pose bridge. */
     private boolean requestStandaloneSpatial(int mode) {
         SpatialLink link = spatialLink;
-        if (link == null || (mode != SpatialWire.MODE_OFF && mode != SpatialWire.MODE_FIXED)) return false;
+        if (link == null) return false;
+        if (mode == SpatialWire.MODE_HEAD_TRACKING) {
+            // Hand tracking requests over to the hub's motion engine; the fixed preference
+            // still needs to be on for the renderer, so fall through to set it first.
+            boolean sent = link.setFixed(address, true);
+            motionTrackingWanted(true);
+            return sent;
+        }
+        if (mode != SpatialWire.MODE_OFF && mode != SpatialWire.MODE_FIXED) return false;
+        if (mode == SpatialWire.MODE_OFF) motionTrackingWanted(false);
         if (Looper.myLooper() == Looper.getMainLooper()) {
             refreshSpatialAsync();
             return false;
@@ -275,6 +292,19 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         }
         publish();
         return sent;
+    }
+
+    /** Persists the head-tracking wish and starts or stops the hub motion engine accordingly. */
+    private void motionTrackingWanted(boolean wanted) {
+        // Persisted by the motion engine into the hub's own prefs (remote prefs are read-only here).
+        if (motion != null) {
+            String matrix = motion.ownsTracking() ? motion.matrixRaw() : null;
+            motion.configure(matrix, wanted);
+        }
+        NativeAacpHost aacp = nativeAacp;
+        if (aacp == null) return;
+        if (wanted) aacp.motionRouteReady();
+        else aacp.motionRouteLost();
     }
 
     /** The renderer state mapped into the control shape the spatial switches read. */
@@ -739,12 +769,31 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             loseControl();
             standalone = null;
         }
+        // The app's pose session died with it: hand head tracking over to the hub engine so
+        // the stream never gaps. Reload first — the app may have written a newer calibration.
+        takeOverMotion();
         if (Looper.myLooper() == Looper.getMainLooper()) refreshSpatialAsync();
         else refreshStandaloneSpatial();
         DiagnosticLog.i(TAG, "App left the hub");
         sight();
         publish();
         scan.refresh();
+    }
+
+    /** Starts hub-owned head tracking when the persisted preference asks for it. */
+    private void takeOverMotion() {
+        MotionHost engine = motion;
+        NativeAacpHost aacp = nativeAacp;
+        if (engine == null || aacp == null) return;
+        if (!engine.ownsTracking()) return;
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "app died, hub takes over head tracking");
+        aacp.motionRouteReady();
+    }
+
+    /** The app resumed: stop the hub-owned session so the two never double-feed the renderer. */
+    private void releaseMotion() {
+        NativeAacpHost aacp = nativeAacp;
+        if (aacp != null) aacp.motionRouteLost();
     }
 
     /** The control channel's readings start to age from now; its live fields no longer hold. */
@@ -851,6 +900,11 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
                 return nativeAacp != null && nativeAacp.write(HubBundles.AacpPacket.from(request)) ? HubWire.OK : HubWire.FAILED;
             case HubWire.RESTART_AACP:
                 return nativeAacp != null && nativeAacp.restart(HubBundles.AacpPacket.from(request)) ? HubWire.OK : HubWire.FAILED;
+            case HubWire.CONFIG_MOTION:
+                // Calibration or the tracking choice changed while the app stays connected.
+                if (closed || callback == null || motion == null) return HubWire.FAILED;
+                motion.configure(request.getString("motionMatrix"), request.getBoolean("headTracking", false));
+                return HubWire.OK;
             default:
                 return HubWire.FAILED;
         }
@@ -895,6 +949,11 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
             // A fresh app has not reported its session yet.
             loseControl();
             bind(hello.address);
+            // Calibration and the tracking wish ride on the handshake: remote preferences are
+            // only a daemon-pushed snapshot here and go stale while the app is alive.
+            if (motion != null) motion.configure(hello.motionMatrix, hello.headTracking);
+            // The app is back: it owns poses again, so the hub engine must yield its session.
+            releaseMotion();
             if (nativeAacp != null) nativeAacp.subscribe(link);
         }
         sight();

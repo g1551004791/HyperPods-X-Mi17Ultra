@@ -35,6 +35,7 @@ public final class HyperPodsModule extends XposedModule {
     @Override public void onModuleLoaded(ModuleLoadedParam param) {
         main = new Handler(Looper.getMainLooper());
         processName = param.getProcessName();
+        instance = this;
         Compatibility.process(processName);
         if (BluetoothAudioWire.HOST.equals(processName) || "com.android.settings".equals(processName)
                 || "com.xiaomi.bluetooth".equals(processName)) {
@@ -319,6 +320,17 @@ public final class HyperPodsModule extends XposedModule {
         // Retain the framework's own module log as well as the exportable buffer.
         String detail = message + (error == null ? "" : "\n" + Log.getStackTraceString(error));
         log(priority, tag, LogRedactor.limitUtf8(LogRedactor.redact(detail), 7500));
+    }
+
+    /** The live module in this process; hub-side code logs through it when logcat is filtered. */
+    private static volatile HyperPodsModule instance;
+
+    /** Framework-log bridge for components that outlive the module callback (e.g. the hub). */
+    static void frameworkLog(int priority, String tag, String message) {
+        HyperPodsModule current = instance;
+        if (current == null) return;
+        try { current.log(priority, tag, LogRedactor.limitUtf8(LogRedactor.redact(message), 7500)); }
+        catch (RuntimeException ignored) { /* framework log must never break the hub */ }
     }
 
     private void installDiagnosticBridge() {

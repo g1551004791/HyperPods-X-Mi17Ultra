@@ -227,6 +227,22 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) :
         DeviceRepository.update{it.copy(hub=null,hubStatus=text(R.string.hub_disconnected))}
     }
 
+    /**
+     * Pushes a new calibration or head-tracking choice to the hub's motion engine while the app
+     * stays connected. One binder transact; never re-runs the handshake, so the live control
+     * session is untouched.
+     */
+    fun refreshMotionConfig() {
+        val binder = hub ?: return
+        scope.launch {
+            val request = Bundle().apply {
+                putString("motionMatrix", FrameworkBridge.calibrationMatrix())
+                putBoolean("headTracking", FrameworkBridge.headTrackingWanted())
+            }
+            runCatching { transact(binder, HubWire.CONFIG_MOTION, request) }
+        }
+    }
+
     private suspend fun connect() {
         if(closed||hub!=null)return
         retry?.cancel()
@@ -236,7 +252,8 @@ class HubClient(context:Context,private val onLid:(event:Int,popup:Int)->Unit) :
         val callback = callbackFor(binder)
         synchronized(callbackLock) { activeCallback = callback }
         val (status,reply)=runCatching{transact(binder,HubWire.HELLO,
-            HubBundles.Hello(HubWire.VERSION,callback,DeviceRepository.state.value.address,popupCredential,controlTarget).toBundle())}
+            HubBundles.Hello(HubWire.VERSION,callback,DeviceRepository.state.value.address,popupCredential,controlTarget,
+                FrameworkBridge.calibrationMatrix(),FrameworkBridge.headTrackingWanted()).toBundle())}
             .getOrElse{drop();scheduleRetry(text(R.string.hub_handshake_failed, it.javaClass.simpleName));return}
         when(status) {
             HubWire.OK -> Unit

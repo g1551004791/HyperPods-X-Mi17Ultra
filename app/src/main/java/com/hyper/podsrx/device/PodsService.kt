@@ -41,6 +41,8 @@ class PodsService: Service() {
         fun previewIsland() {instance?.popup?.show(PopupReason.ISLAND_PREVIEW,preview=true)?:DeviceRepository.message(R.string.start_earbud_service_first)}
         fun spatialRefresh(){instance?.spatial?.refreshNow()}
         fun refreshHubDiagnostics(){instance?.hubClient?.refreshDiagnostics()}
+        /** Pushes calibration / head-tracking choice to the hub's motion engine. */
+        fun refreshMotionConfig(){instance?.hubClient?.refreshMotionConfig()}
         suspend fun setAlias(address: String, name: String): Boolean = instance?.hubClient?.setAlias(address, name) ?: false
         fun spatialBeginCalibration(){instance?.spatial?.beginCalibration()}
         fun spatialCancelCalibration(){instance?.spatial?.cancelCalibration()}
@@ -211,6 +213,9 @@ class PodsService: Service() {
             is Event.Information -> {
                 DeviceRepository.update{it.copy(name=event.name,model=event.model,firmware=event.firmware)}
                 DeviceRepository.log(strings(R.string.model_firmware_log, event.model, event.firmware))
+                // The hub's handshake may have run before this report: resend the calibration now
+                // that the identity is known, so hub-owned head tracking has its matrix.
+                hubClient.refreshMotionConfig()
             }
             is Event.Keys -> {
                 val address=DeviceRepository.state.value.address

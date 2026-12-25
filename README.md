@@ -15,6 +15,8 @@ HyperPods-X 是面向小米 HyperOS 的 AirPods 系统级集成模块（Android 
 - 空间音频控制迁入常驻宿主 `com.xiaomi.bluetooth`（`SpatialLink`、`SpatialHost.hubBridge`、`HubHost.standaloneControl`）：App 退出后仍可切换固定/关闭声场
 - 系统蓝牙详情页“空间音频”开关与融合设备中心卡片状态同步（`NativeAirPodsSpatialAdapter`、`BluetoothSettingsSpatialAdapter`、`HubReader`）
 - 修正动态头部追踪左右声像镜像（`Motion.kt` 对 yaw 取反）：左转头右耳更响、右转头左耳更响
+- **头部追踪下沉到常驻宿主**（`MotionHost`、`NativeAacpHost` 订阅状态机）：姿态解码、校准矩阵应用与 RTBuddy 订阅全部在 `com.xiaomi.bluetooth` 内完成，App 进程被杀后头追持续运行；App 仅负责校准与配置，经 HELLO 握手把矩阵与意愿下发给宿主
+- **断连自动恢复头追**：偏好持久化，重连/冷启动后自动恢复；宿主监听 ACL 连接并主动 `setActiveDevice` 抢占活动设备，断连到恢复约 2.7 秒（上游约 63 秒且需手动重开）
 - `CodecInjector` 增加 Xiaomi 17 Pro Max / 17 Ultra build id 白名单
 
 除上述改动外，其余代码与上游一致。
@@ -95,6 +97,25 @@ HyperPods-X v0.6.0 的动态头部追踪已通过真机验证。
 - **Apple 生态功能**：不支持 Apple 查找网络（Find My）、固件升级及导入 Apple 个人空间音频轮廓。
 - **空间音频细节**：头部追踪的长周期漂移补偿仍在持续优化中。
 
+## 卸载
+
+模块全部为内存级注入：不修改 `/system`、不刷分区、不装 Magisk 模块。卸载三步即可完全回到原生状态：
+
+1. **关闭模块**：LSPosed 管理器 → 模块 → HyperPods-X → 关闭启用开关。
+2. **卸载应用**：系统设置 → 应用 → HyperPods-X → 卸载（或 `adb uninstall com.hyper.podsrx`）。
+3. **重启作用域进程**，让系统进程卸掉已注入的代码：最省事是重启手机；或关闭再打开蓝牙（覆盖 `com.android.bluetooth` 与 `com.xiaomi.bluetooth`），再在 LSPosed「重启作用域」里重启系统界面 / 设备互联 / 手机管家。
+
+> 只做第 2 步不重启进程时，弹窗与头追会在下次进程重启前继续生效——这是 LSPosed 的注入机制，不是残留。
+
+卸载后各组件的状态：
+
+| 组件 | 卸载后 | 残留 |
+|---|---|---|
+| 全部 hook（弹窗 / 头追 / 空间音频 / 卡片） | 进程重启后消失 | 无 |
+| AAC-ELD 编码器与 Dolby 渲染桥 | 随进程死亡消失（内存加载，不落盘） | 无 |
+| 校准数据与配置 | 随 APK 卸载清除 | 无 |
+| 系统原生空间音频开关 | 模块运行期间会把该开关迁移到模块内管理；卸载后在系统蓝牙详情页重新打开即可 | 一条迁移标记，无功能影响 |
+
 ---
 
 ## 从源码构建
@@ -136,7 +157,7 @@ HyperPods-X/
 └── docs/            # 架构设计、测试记录与技术规范
 ```
 
-- **隐私与本地存储**：应用不申请互联网权限；所有耳机身份材料与广播解密密钥均在本地通过 Android Keystore 加密存储。
+- **隐私与本地存储**：应用不申请互联网权限；所有耳机身份材料与广播解密密钥均在本地通过 Android Keystore 加密存储。头部追踪的校准矩阵（仅三轴方向，不含任何个人数据）会同步一份到常驻蓝牙宿主的私有偏好，供 App 不在时维持头追。
 
 ---
 
