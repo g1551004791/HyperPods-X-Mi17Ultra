@@ -379,6 +379,7 @@ final class NativeAacpHost {
                 if (arrived) {
                     HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "poses flowing from service " + service);
                     if (motion != null) motion.startForwarding(address);
+                    motionHandler.postDelayed(this::watchMotion, MOTION_STALE_MS);
                     return;
                 }
                 writeDirect(MotionCodec.INSTANCE.subscription(service, 0, ++motionSequence));
@@ -394,6 +395,28 @@ final class NativeAacpHost {
     }
 
     private static final int[] MOTION_SERVICES = {16, 15, 14, 6};
+
+    /**
+     * The earbuds stop streaming when they sleep (back in the case) without the AACP socket
+     * always going away, so linkLost() cannot be the only trigger. While a hub session is
+     * live, a silent stream means the subscription was dropped on the earbud side: redo it.
+     */
+    private static final long MOTION_STALE_MS = 3000;
+
+    private synchronized void watchMotion() {
+        if (closed || setupStep < 0 || !motionWanted) return;
+        if (motion == null || !motion.ownsTracking()) return;
+        if (!socketLive()) return; // linkLost()/linkEstablished() own this case
+        if (motion.sincePose() < MOTION_STALE_MS) {
+            motionHandler.postDelayed(this::watchMotion, MOTION_STALE_MS);
+            return;
+        }
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "pose stream stalled, resubscribing");
+        if (motion != null) motion.stopForwardingNow();
+        setupStep = 0;
+        motionServiceIndex = 0;
+        motionHandler.post(this::advanceMotionSetup);
+    }
 
     /** Called when tracking must stop (app took over, mode changed, earbuds gone). */
     synchronized void motionRouteLost() {

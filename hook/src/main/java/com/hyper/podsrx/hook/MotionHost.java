@@ -136,6 +136,11 @@ final class MotionHost {
         return poses;
     }
 
+    /** Milliseconds since the last decoded pose; Long.MAX when none has arrived yet. */
+    synchronized long sincePose() {
+        return lastPoseAt == 0 ? Long.MAX_VALUE : SystemClock.elapsedRealtime() - lastPoseAt;
+    }
+
     /** The serialized matrix the app last sent, or null. */
     synchronized String matrixRaw() {
         return matrixRaw;

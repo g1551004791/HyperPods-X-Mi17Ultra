@@ -168,6 +168,12 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         host.motion = new MotionHost(context, host.spatialLink);
         if (host.nativeAacp != null) host.nativeAacp.attachMotion(host.motion);
         host.motion.attach();
+        // The hub can restart on its own (module reload, crash recovery) with no app around to
+        // die and trigger the takeover. If the persisted intent is already there, honour it.
+        if (host.motion.ownsTracking() && host.nativeAacp != null) {
+            HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "hub booted with a persisted tracking intent");
+            host.main.postDelayed(host.nativeAacp::motionRouteReady, 1500);
+        }
         host.spatialReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent intent) {
                 if (host.closed || !ReloadLifecycle.isActive() || !BluetoothAudioWire.CHANGED.equals(intent.getAction())) return;
