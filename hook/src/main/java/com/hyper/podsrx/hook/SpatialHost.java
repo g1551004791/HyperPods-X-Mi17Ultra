@@ -49,11 +49,15 @@ final class SpatialHost extends Binder {
     private final Method getActiveDevice;
     private final Method getCodecStatus;
     private final Method setCodecConfigPreference;
+    private final Method setActiveDevice;
     private Object routingListener;
     private Method removeRoutingListener;
     private BluetoothProfile profile;
     private String address = "";
     private String attempted = "";
+    /** Address we already sent one setActiveDevice nudge for; reset on target change. */
+    private String nudged = "";
+    private final Runnable nudge = this::nudgeActive;
     private boolean fixed;
     private boolean route;
     private boolean codec;
@@ -92,6 +96,7 @@ final class SpatialHost extends Binder {
         getCodecStatus = BluetoothA2dp.class.getMethod("getCodecStatus", BluetoothDevice.class);
         setCodecConfigPreference = BluetoothA2dp.class.getMethod(
             "setCodecConfigPreference", BluetoothDevice.class, BluetoothCodecConfig.class);
+        setActiveDevice = BluetoothA2dp.class.getMethod("setActiveDevice", BluetoothDevice.class);
         attachInterface(null, SpatialWire.DESCRIPTOR);
     }
 
@@ -119,7 +124,15 @@ final class SpatialHost extends Binder {
         }
     };
     private final BroadcastReceiver routes = new BroadcastReceiver() {
-        @Override public void onReceive(Context receiverContext, Intent intent) { refresh(); }
+        @Override public void onReceive(Context receiverContext, Intent intent) {
+            // ACL beats the A2DP profile broadcasts by seconds; grab the active slot as soon
+            // as the physical link exists so the media route never waits for the manager.
+            if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(intent.getAction())) {
+                BluetoothDevice linked = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+                if (linked != null && address.equalsIgnoreCase(linked.getAddress())) scheduleNudge(400);
+            }
+            refresh();
+        }
     };
     private final BroadcastReceiver renderPreference = new BroadcastReceiver() {
         @Override public void onReceive(Context receiverContext, Intent intent) {
@@ -181,6 +194,7 @@ final class SpatialHost extends Binder {
         IntentFilter routeFilter = new IntentFilter(ACTIVE_DEVICE_CHANGED);
         routeFilter.addAction(CODEC_CHANGED);
         routeFilter.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
+        routeFilter.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
         context.registerReceiver(routes, routeFilter, android.Manifest.permission.BLUETOOTH_PRIVILEGED,
             main, Context.RECEIVER_EXPORTED);
         config.registerOnSharedPreferenceChangeListener(configListener);
@@ -228,6 +242,7 @@ final class SpatialHost extends Binder {
             stopTracking();
             address = target;
             attempted = "";
+            nudged = "";
             fixed = preferences.getBoolean(BluetoothAudioWire.FIXED_PREFERENCE + ":" + address, false);
             BluetoothAudioNative.setTarget(address.isEmpty() ? 0 : Long.parseLong(address.replace(":", ""), 16));
         }
@@ -238,6 +253,10 @@ final class SpatialHost extends Binder {
             BluetoothDevice active = profile == null ? null : (BluetoothDevice) getActiveDevice.invoke(profile);
             if (active == null || !address.equalsIgnoreCase(active.getAddress())) {
                 attempted = "";
+                // A2DP reports connected but the ActiveDeviceManager has not made the earbuds
+                // active again yet (media mode was lost during the drop). Request the switch
+                // once so the route comes back in seconds instead of waiting for the system.
+                scheduleNudge(0);
                 return;
             }
             route = audio.getMode() == AudioManager.MODE_NORMAL &&
@@ -266,6 +285,33 @@ final class SpatialHost extends Binder {
             }
             if (!address.equals(previousAddress) || route != previousRoute || codec != previousCodec ||
                     available != previousAvailable || fixed != previousFixed) scheduleChangeNotice();
+        }
+    }
+
+    /** Requests the active slot once A2DP reports the earbuds connected; ACL calls this too. */
+    private void scheduleNudge(long delayMs) {
+        if (closed || address.isEmpty()) return;
+        main.removeCallbacks(nudge);
+        main.postDelayed(nudge, delayMs);
+    }
+
+    private void nudgeActive() {
+        if (closed || profile == null || nudged.equals(address)) return;
+        try {
+            Object active = getActiveDevice.invoke(profile);
+            if (active != null) return; // manager already decided; leave it alone
+            for (Object connected : profile.getConnectedDevices()) {
+                if (connected instanceof BluetoothDevice device &&
+                        address.equalsIgnoreCase(device.getAddress())) {
+                    nudged = address;
+                    setActiveDevice.invoke(profile, device);
+                    DiagnosticLog.i(TAG, "Requested active A2DP device after reconnect");
+                    refresh();
+                    break;
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            DiagnosticLog.w(TAG, "Active device nudge failed", error);
         }
     }
 

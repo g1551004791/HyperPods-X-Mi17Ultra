@@ -99,6 +99,9 @@ class SpatialAudio(
     private var operation=0L
     @Volatile private var trackingRequested=false
     private var resumeTrackingAfterReadback = false
+    /** Last mode the user picked in the app; HEAD_TRACKING is restored after any reconnect. */
+    private val modePrefs=context.getSharedPreferences("spatial_mode",0)
+    @Volatile private var forwardedAt=0L
     private var playbackJob:Job?=null
     private var session=0L
     @Volatile private var active=false
@@ -144,6 +147,9 @@ class SpatialAudio(
                 // A visible page or a running session follows the host as it moves; otherwise the
                 // route, the control channel and the pages ask for a refresh when it can change.
                 if(following())withTimeoutOrNull(followMs){wake.receive()} else wake.receive()
+                // A pending reconnect-resume waits on this same channel indirectly; re-signal so
+                // its own loop re-checks state after every refresh cycle too.
+                if(modePrefs.getBoolean("head_tracking",false)&&!active&&!forwarding)wake.trySend(Unit)
             }
         }
         // A session started from a native panel, with no page open, is followed as well.
@@ -214,6 +220,7 @@ class SpatialAudio(
             if(session!=queriedSession||forwarding!=wasForwarding||DeviceRepository.state.value.address!=current.address)return
             if (bridgeReady && !compatible &&
                 (forwarding || trackingRequested && DeviceRepository.state.value.spatial.compatible)) {
+                modePrefs.edit().putBoolean("head_tracking",false).apply()
                 stopMotion(text(R.string.system_spatial_disabled))
             } else if(forwarding&&!tracking){
                 stopMotion(text(R.string.tracking_stopped_restart))
@@ -230,6 +237,7 @@ class SpatialAudio(
     }
     @Synchronized fun selectMode(mode:SpatialMode){
         resumeTrackingAfterReadback = false
+        modePrefs.edit().putBoolean("head_tracking",mode==SpatialMode.HEAD_TRACKING).apply()
         val device=DeviceRepository.state.value
         val current=device.spatial
         if(current.modeChanging||finishing||current.calibrationMode||selfTesting)return
@@ -495,6 +503,32 @@ class SpatialAudio(
     @Synchronized fun controlOpened(wasReadback: Boolean) {
         if (!wasReadback) resumeTrackingAfterReadback = false
         refreshNow()
+        // The earbuds came back after a drop or re-entry from range: restore head tracking
+        // once the route and renderer report ready. A manual OFF clears the preference.
+        if (modePrefs.getBoolean("head_tracking", false)) {
+            val cleanup = cleanupJob
+            scope.launch {
+                cleanup?.join()
+                // The A2DP route can lag the control channel by a minute or more after a drop.
+                // Wait on the wake channel with a bounded poll fallback: every refresh trigger
+                // (audio-host broadcast, ACL/A2DP change, page open) advances us instantly.
+                withTimeoutOrNull(180000) {
+                    while (isActive) {
+                        val state = DeviceRepository.state.value
+                        if (state.connected && state.spatial.available) break
+                        withTimeoutOrNull(3000) { wake.receive() }
+                    }
+                }
+                synchronized(this@SpatialAudio) {
+                    if (modePrefs.getBoolean("head_tracking", false)
+                        && DeviceRepository.state.value.connected
+                        && DeviceRepository.state.value.spatial.available
+                        && !active && !trackingRequested && !forwarding) {
+                        startTracking()
+                    }
+                }
+            }
+        }
     }
 
     @Synchronized fun wearing(event: Event.Wearing) {
