@@ -7,7 +7,6 @@ import org.junit.Test;
 public class PhoneAnchorTest {
     private static final double EPS = 1e-9;
     private static final double DEG = Math.PI / 180;
-    private static final long WINDOW = PhoneAnchor.SCREEN_STILLNESS_WINDOW_MILLIS;
 
     /** Unit quaternion for a rotation of {@code deg} about the axis (x, y, z). */
     private static double[] axisAngle(double x, double y, double z, double deg) {
@@ -81,9 +80,13 @@ public class PhoneAnchorTest {
         return t;
     }
 
-    /** Rest long enough for the stillness window to have filled. */
-    private static double rested(PhoneAnchor anchor, double[] q) {
-        return hold(anchor, q, 0, 2 * WINDOW + 400);
+    /** A loaded anchor resting at {@code flatTurned(deg)} with its reference taken there. */
+    private static PhoneAnchor anchoredAt(double deg) {
+        PhoneAnchor anchor = new PhoneAnchor();
+        double[] q = flatTurned(deg);
+        hold(anchor, q, 0, 400);
+        anchor.anchor();
+        return anchor;
     }
 
     @Test public void inertUntilAnchored() {
@@ -94,6 +97,7 @@ public class PhoneAnchorTest {
         anchor.apply(hid);
         assertEquals(0.3, hid[2], EPS);
         assertFalse(anchor.anchored());
+        assertEquals(0, anchor.delta(), EPS);
     }
 
     @Test public void anchorWaitsForTheFirstSample() {
@@ -105,74 +109,61 @@ public class PhoneAnchorTest {
         anchor.apply(hid);
         assertEquals(0.5, hid[2], EPS); // nothing to correct with yet
 
+        // The first sample after anchoring becomes the reference, with no correction yet.
         double[] q = flatTurned(0);
-        hold(anchor, q, 0, 400);
+        hold(anchor, q, 0, 40);
         assertTrue(anchor.hasHeading());
         assertEquals(0, anchor.delta(), EPS);
+        // And the next turn is measured from that first sample, not from north.
+        double[] turned = flatTurned(12);
+        hold(anchor, turned, 40, 20);
+        assertAngle(12, anchor.delta());
     }
 
     @Test public void turningThePhoneTurnsTheStageWithIt() {
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(0));
-        anchor.anchor();
-        assertFalse(anchor.phoneMoving());
-
-        // Creeping along, a degree at a time, never more than 5deg from anything in the
-        // window: the phone counts as still throughout and the stage follows it.
+        PhoneAnchor anchor = anchoredAt(0);
         double[] q = flatTurned(1);
-        t += 20;
-        anchor.onRotationVector(q[0], q[1], q[2], q[3], (long) t);
+        anchor.onRotationVector(q[0], q[1], q[2], q[3], 420);
         assertAngle(1, anchor.delta());   // delta() is in radians; assertAngle converts
         double[] hid = {0, 0, 0};
         anchor.apply(hid);
         assertAngle(-1, hid[2]); // the stage sits 1deg to the left relative to the head
     }
 
-    @Test public void movingThePhoneReleasesTheStageUntilItRests() {
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(0));
-        anchor.anchor();
-
-        // Pick it up and swing it well past the threshold: the stage goes back to the head.
-        double[] moved = flatTurned(60);
-        t += 20;
-        anchor.onRotationVector(moved[0], moved[1], moved[2], moved[3], (long) t);
-        assertTrue(anchor.phoneMoving());
-        assertEquals(0, anchor.delta(), EPS);
-        double[] hid = {0, 0, 0.2};
+    @Test public void aFastTurnIsFollowedAtOnce() {
+        // Regression: an earlier port of libheadtracking's stillness gate dropped the stage
+        // while the phone was "moving" (>5deg inside a 10s window) and re-anchored it at rest,
+        // so every real turn ended up with a zero correction and the toggle did nothing.
+        PhoneAnchor anchor = anchoredAt(0);
+        double[] q = flatTurned(60);
+        anchor.onRotationVector(q[0], q[1], q[2], q[3], 420);
+        assertAngle(60, anchor.delta());
+        double[] hid = {0, 0, 0.1};
         anchor.apply(hid);
-        assertEquals(0.2, hid[2], EPS);
+        assertAngle(degrees(0.1) - 60, hid[2]);
 
-        // Put down at the new heading. Released until a full window passes with no movement.
-        t = hold(anchor, moved, t, WINDOW - 2000);
-        assertTrue("still inside the stillness window", anchor.phoneMoving());
-        t = hold(anchor, moved, t, WINDOW);
-        assertFalse("at rest for a full window", anchor.phoneMoving());
-        assertEquals(0, anchor.delta(), 1e-9); // re-anchored: the stage sits on the phone again
+        // The stage follows every intermediate heading, not just the resting one.
+        for (double deg : new double[]{90, 120, 180, -150, -90, -30, 0}) {
+            q = flatTurned(deg);
+            anchor.onRotationVector(q[0], q[1], q[2], q[3], 440);
+            assertAngle(deg, anchor.delta());
+        }
     }
 
-    @Test public void aSmallTurnRightAfterPuttingItDownIsIgnored() {
-        // Once the phone rests somewhere new, that is where the stage should be — not wherever
-        // it was pointing mid-air.
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(0));
-        anchor.anchor();
-        double[] moved = flatTurned(60);
-        t += 20;
-        anchor.onRotationVector(moved[0], moved[1], moved[2], moved[3], (long) t);
-        double[] resting = flatTurned(50);
-        t = hold(anchor, resting, t, 2 * WINDOW + 400);
-        assertFalse(anchor.phoneMoving());
-        assertEquals(0, anchor.delta(), 1e-9);
+    @Test public void keepingThePhoneStillKeepsTheStageStill() {
+        PhoneAnchor anchor = anchoredAt(40);
+        double t = 420;
+        for (int i = 0; i < 600; i++) { // 12s of repeated samples at the same heading
+            double[] q = flatTurned(40);
+            anchor.onRotationVector(q[0], q[1], q[2], q[3], t += 20);
+        }
+        assertAngle(0, anchor.delta());
     }
 
     @Test public void onlyYawIsTouched() {
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(0));
-        anchor.anchor();
+        PhoneAnchor anchor = anchoredAt(0);
         double[] q = flatTurned(3);
-        t += 20;
-        anchor.onRotationVector(q[0], q[1], q[2], q[3], (long) t);
+        anchor.onRotationVector(q[0], q[1], q[2], q[3], 420);
         double[] hid = {0.25, -0.5, 0.75};
         anchor.apply(hid);
         assertEquals(0.25, hid[0], EPS);
@@ -181,104 +172,80 @@ public class PhoneAnchorTest {
     }
 
     @Test public void standingThePhoneUpDoesNotMoveTheStage() {
-        // The phone is the sound source as an object: tilting it is not moving it... but it is
-        // a large rotation, so the stillness gate releases the stage while it happens, and the
-        // heading is unchanged once it rests again.
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(0));
-        anchor.anchor();
+        // The phone is the sound source as an object: tilting it is not turning it.
+        PhoneAnchor anchor = anchoredAt(0);
         double[] upright = qmul(flatTurned(0), axisAngle(1, 0, 0, 80));
-        t += 20;
-        anchor.onRotationVector(upright[0], upright[1], upright[2], upright[3], (long) t);
-        assertTrue("a 80deg tilt is motion", anchor.phoneMoving());
-        hold(anchor, upright, t, 2 * WINDOW + 400);
-        assertFalse(anchor.phoneMoving());
-        assertEquals(0, anchor.delta(), 1e-6);
+        anchor.onRotationVector(upright[0], upright[1], upright[2], upright[3], 420);
+        assertAngle(0, anchor.delta());
+        // Turned 30deg and held upright: still only the turn counts.
+        double[] uprightTurned = qmul(flatTurned(30), axisAngle(1, 0, 0, 80));
+        anchor.onRotationVector(uprightTurned[0], uprightTurned[1], uprightTurned[2], uprightTurned[3], 440);
+        assertAngle(30, anchor.delta());
     }
 
     @Test public void constantMagneticOffsetCancels() {
-        // A pure heading question, so keep the turn inside the motion threshold: the point is
-        // that both instances see the same 4deg difference and never the absolute 25deg.
-        PhoneAnchor a = new PhoneAnchor();
-        PhoneAnchor b = new PhoneAnchor();
-        rested(a, flatTurned(0));
-        rested(b, flatTurned(25)); // same physical spot, 25deg of magnetic offset
-        a.anchor();
-        b.anchor();
-        double t = 20400;
+        // Same physical spot, 25deg of magnetic offset between the two phones: only the turn
+        // since the anchor matters, never the absolute azimuth.
+        PhoneAnchor a = anchoredAt(0);
+        PhoneAnchor b = anchoredAt(25);
         double[] a1 = flatTurned(4), b1 = flatTurned(29);
-        t += 20;
-        a.onRotationVector(a1[0], a1[1], a1[2], a1[3], (long) t);
-        b.onRotationVector(b1[0], b1[1], b1[2], b1[3], (long) t);
-        assertFalse(a.phoneMoving());
+        a.onRotationVector(a1[0], a1[1], a1[2], a1[3], 420);
+        b.onRotationVector(b1[0], b1[1], b1[2], b1[3], 420);
         assertEquals(a.delta(), b.delta(), 1e-9);
         assertAngle(4, a.delta());
     }
 
     @Test public void correctionWrapsAcrossNorth() {
         // Two degrees clockwise through north: a short way round, not 358deg the other way.
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(179));
-        anchor.anchor();
+        PhoneAnchor anchor = anchoredAt(179);
         double[] q = flatTurned(-179);
-        t += 20;
-        anchor.onRotationVector(q[0], q[1], q[2], q[3], (long) t);
-        assertFalse(anchor.phoneMoving());
+        anchor.onRotationVector(q[0], q[1], q[2], q[3], 420);
         assertAngle(2, anchor.delta());
-        // And the same step the other way round the pole is minus two.
         anchor.reAnchor();
-        t += 20;
         double[] back = flatTurned(179);
-        anchor.onRotationVector(back[0], back[1], back[2], back[3], (long) t);
+        anchor.onRotationVector(back[0], back[1], back[2], back[3], 440);
         assertAngle(-2, anchor.delta());
     }
 
-    @Test public void aTurnPastTheThresholdReleasesThenReanchors() {
-        // Turning the phone to a new heading is "moving it": the stage lets go while it turns
-        // and lands on the new heading once it rests. It never shows the in-between angle.
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(0));
-        anchor.anchor();
-        double[] q = flatTurned(10);
-        t += 20;
-        anchor.onRotationVector(q[0], q[1], q[2], q[3], (long) t);
-        assertTrue(anchor.phoneMoving());
-        assertAngle(0, anchor.delta());
-        hold(anchor, q, t, 2 * WINDOW + 400);
-        assertFalse(anchor.phoneMoving());
-        assertAngle(0, anchor.delta()); // now anchored at 10deg
-        // From there, a small further turn is followed relative to the new anchor.
-        double[] q2 = flatTurned(13);
-        t += 2 * WINDOW + 400 + 20;
-        anchor.onRotationVector(q2[0], q2[1], q2[2], q2[3], (long) t);
-        assertFalse(anchor.phoneMoving());
-        assertAngle(3, anchor.delta());
-    }
-
     @Test public void releaseStopsCorrecting() {
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(0));
-        anchor.anchor();
-        double[] q = flatTurned(3);
-        t += 20;
-        anchor.onRotationVector(q[0], q[1], q[2], q[3], (long) t);
+        PhoneAnchor anchor = anchoredAt(0);
+        double[] q = flatTurned(30);
+        anchor.onRotationVector(q[0], q[1], q[2], q[3], 420);
+        assertAngle(30, anchor.delta());
         anchor.release();
         assertFalse(anchor.anchored());
+        assertEquals(0, anchor.delta(), EPS);
         double[] hid = {0, 0, 0.2};
         anchor.apply(hid);
         assertEquals(0.2, hid[2], EPS);
+        // Samples keep arriving while off; re-anchoring later uses that same current heading.
+        anchor.onRotationVector(q[0], q[1], q[2], q[3], 440);
+        assertTrue(anchor.hasHeading());
+        assertEquals(0, anchor.delta(), EPS);
+        anchor.anchor();
+        assertAngle(0, anchor.delta());
     }
 
     @Test public void reAnchorUsesTheCurrentHeading() {
-        PhoneAnchor anchor = new PhoneAnchor();
-        double t = rested(anchor, flatTurned(0));
-        anchor.anchor();
-        double[] q = flatTurned(3);
-        t += 20;
-        anchor.onRotationVector(q[0], q[1], q[2], q[3], (long) t);
-        assertAngle(3, anchor.delta());
+        PhoneAnchor anchor = anchoredAt(0);
+        double[] q = flatTurned(30);
+        anchor.onRotationVector(q[0], q[1], q[2], q[3], 420);
+        assertAngle(30, anchor.delta());
         anchor.reAnchor();
         assertEquals(0, anchor.delta(), EPS);
+        double[] turned = flatTurned(42);
+        anchor.onRotationVector(turned[0], turned[1], turned[2], turned[3], 440);
+        assertAngle(12, anchor.delta());
+    }
+
+    @Test public void yawCorrectionWraps() {
+        PhoneAnchor anchor = anchoredAt(0);
+        double[] q = flatTurned(170);
+        anchor.onRotationVector(q[0], q[1], q[2], q[3], 420);
+        double[] hid = {0, 0, rad(160)};
+        anchor.apply(hid);
+        assertTrue("kept inside (-pi, pi]: " + hid[2], hid[2] > -Math.PI - 1e-9 && hid[2] <= Math.PI + 1e-9);
+        assertAngle(160 - 170, hid[2]);
     }
 
     // ---- StillnessDetector (platform semantics) ----

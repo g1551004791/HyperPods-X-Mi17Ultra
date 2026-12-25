@@ -213,6 +213,10 @@ final class MotionHost {
             // hand over its reference when it dies (it gets no chance to send anything), and
             // the hub starts from where the head is now.
             clearReference();
+            // The stage reference is fresh (head forward now), so with aim-at-phone pin the
+            // anchor to the phone's present heading too; otherwise the rotation accumulated
+            // since the toggle would be subtracted from a reference that no longer has it.
+            phone.reAnchor();
             HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "session started=" + forwarding);
         }
     }

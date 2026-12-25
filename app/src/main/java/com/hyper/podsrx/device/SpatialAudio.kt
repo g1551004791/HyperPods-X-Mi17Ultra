@@ -48,7 +48,7 @@ data class SpatialState(
     ,val calibrationMode:Boolean=false,val calibrationPreparing:Boolean=false,val notice: UiText = text("")
     ,val modeChanging:Boolean=false,val requestedMode:SpatialMode?=null
     /** "Aim at phone": the hub pins the sound stage to the phone's heading. */
-    ,val phoneAnchored:Boolean=false
+    ,val phoneAnchored:Boolean=false,val phoneDelta:Double=0.0
 ){
     val mode:SpatialMode? get()=when {
         !bridge -> null
@@ -73,6 +73,7 @@ data class SpatialState(
         .put("trackingRequested",trackingRequested).put("trackingStarting",trackingStarting).put("stopping",stopping)
         .put("calibrationMode",calibrationMode).put("calibrationPreparing",calibrationPreparing).put("notice",notice.resolve(strings))
         .put("mode",mode?.name).put("modeChanging",modeChanging).put("requestedMode",requestedMode?.name)
+        .put("phoneAnchored",phoneAnchored).put("phoneDelta",phoneDelta)
 }
 
 /** Acquires and calibrates earbud motion, then forwards it to the Bluetooth renderer. */
@@ -364,8 +365,9 @@ class SpatialAudio(
                 ensureActive()
                 synchronized(this@SpatialAudio){
                     check(operation==generation&&active&&trackingRequested)
-                    // Start tracking from where the head is now.
-                    referenceOrigin=latest;drift.reset()
+                    // Start tracking from where the head is now. The stage's forward is reset
+                    // with it, so the phone anchor is re-pinned to the phone's present heading.
+                    referenceOrigin=latest;drift.reset();phoneAnchor.reAnchor()
                 }
                 val result=request(SpatialWire.START,address=device.address)
                 ensureActive()
@@ -558,7 +560,7 @@ class SpatialAudio(
         if(now-lastUi>200){
             lastUi=now
             state{it.copy(packets=packets,poses=poses,rate=(rateCount*1000/(now-rateAt).coerceAtLeast(1)).toInt(),vector=v,
-                motionStatus=strings(R.string.receiving_quaternion, event.service))}
+                phoneDelta=phoneAnchor.delta(),motionStatus=strings(R.string.receiving_quaternion, event.service))}
         }
     }
     fun acknowledge(ack:Event.MotionAcknowledgement){if(active)state{it.copy(acknowledgedService=ack.service,acknowledgementError=ack.error)}}
@@ -591,7 +593,7 @@ class SpatialAudio(
     @Synchronized fun setPhoneAnchored(enabled:Boolean){
         modePrefs.edit().putBoolean("phone_anchored",enabled).apply()
         if(enabled){observePhone(true);phoneAnchor.anchor()}else{phoneAnchor.release();observePhone(false)}
-        state{it.copy(phoneAnchored=enabled)}
+        state{it.copy(phoneAnchored=enabled,phoneDelta=phoneAnchor.delta())}
         // The hub has its own anchor for when this app is gone.
         PodsService.anchorToPhone(enabled)
     }
@@ -599,7 +601,8 @@ class SpatialAudio(
     @Synchronized fun recenter(){
         if(!forwarding||SystemClock.elapsedRealtime()-latestAt>250)return
         // The current pose becomes "straight ahead", and drift is measured from it afresh.
-        referenceOrigin=latest;drift.reset()
+        // With aim-at-phone the anchor is re-pinned to the phone's present heading as well.
+        referenceOrigin=latest;drift.reset();phoneAnchor.reAnchor()
         notice(text(R.string.recentered))
     }
     fun forwarding(enabled:Boolean){scope.launch{
