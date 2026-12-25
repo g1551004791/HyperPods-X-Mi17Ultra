@@ -67,6 +67,17 @@ On-device testing confirmed that dynamic head tracking works in HyperPods-X v0.6
 
 For first-time Head Tracking use, complete the guided 3-axis calibration (turn right, look up, tilt side) in **Head Tracking & Calibration**. If your phone or seating position shifts during daily use, tap **Face Your Phone and Recenter** to realign.
 
+**Aim at phone** pins the centre of the sound stage to the direction of the phone. The phone counts as a single point in space, so turning or tilting it changes nothing; looking around (yaw and pitch alike pass through) leaves the source where it is.
+
+| Trigger | Behaviour |
+| --- | --- |
+| Turning the switch on | The head's present facing becomes the phone's direction, at once |
+| **Recenter** | Re-pins to the head's present facing, at once |
+| Phone moved, then you glance at it and your head settles | Smooth re-anchor: the old offset bleeds to zero as in Apple's US20220103965A1 (10°/s up to 10°, 60°/s from 60°, linear between) |
+| Phone moved, head never turns | No re-anchor: there is no evidence of a look at the phone |
+
+The in-ear gyroscope has no magnetometer and there is no ranging radio, so the phone's new bearing cannot be measured directly; the industry (Apple, Samsung) likewise re-centres once the phone is detected at rest. On top of rest detection this module requires the head to **turn by at least 10° and then settle**, so a head that merely happens to stop somewhere is not mistaken for one looking at the phone.
+
 The renderer receives stereo PCM from the Bluetooth audio path. See [Spatial Audio Notes](docs/SPATIAL-AUDIO-TEST.md) for device compatibility and verification.
 
 ---

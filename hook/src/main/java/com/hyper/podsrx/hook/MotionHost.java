@@ -14,6 +14,7 @@ import android.util.Log;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Hub-side head-tracking engine. Lives in the persistent com.xiaomi.bluetooth process so the
@@ -46,28 +47,39 @@ final class MotionHost {
     private boolean requested;
     private boolean forwarding;
 
-    // "Aim at phone" and drift compensation share their math with the app through PhoneAnchor
-    // and PoseDriftCompensator (ports of Android's libheadtracking), so the stage does not
-    // jump when the hub takes over from the app.
-    private final PhoneAnchor phone = new PhoneAnchor();
-    /** Pulls the head's reference pose back toward the current one over ~60s. */
-    private final PoseDriftCompensator drift = new PoseDriftCompensator();
-    /** Head orientation at the reference the drift compensator is measured from. */
-
+    // "Aim at phone", drift compensation and the smooth re-anchor share their math with the
+    // app through StageOrigin (an AOSP libheadtracking port plus Apple's bleed-to-zero), so
+    // the stage does not jump when the hub takes over from the app.
+    private final StageOrigin stage = new StageOrigin();
+    /** True while "aim at phone" is on: the phone being put down re-pins the stage. */
+    private boolean phoneAnchored;
+    /** Watches the phone's linear acceleration while the hub owns the stage with aim-at-phone on. */
+    private final PhonePlacementDetector placement = new PhonePlacementDetector();
+    /** Holds a placed phone's re-anchor until the head has turned since and is still (a look at the phone). */
+    private final PhoneReanchorGate gate = new PhoneReanchorGate();
     private SensorManager sensors;
-    private Sensor rotationSensor;
-    private final float[] rotationMatrix = new float[9];
+    private Sensor placementSensor;
+    private int placementSensorType;
+    private final float[] placementGravity = new float[3];
 
-    private final SensorEventListener sensorListener = new SensorEventListener() {
+    private final SensorEventListener placementListener = new SensorEventListener() {
         @Override public void onSensorChanged(SensorEvent event) {
-            if (event.sensor.getType() != Sensor.TYPE_ROTATION_VECTOR) return;
-            // The rotation vector IS the device-to-world quaternion: (x*sin, y*sin, z*sin, cos).
+            if (placementSensor == null || event.sensor.getType() != placementSensorType) return;
             float[] v = event.values;
+            double ax = v[0], ay = v[1], az = v[2];
+            if (placementSensorType == Sensor.TYPE_ACCELEROMETER) {
+                // No linear-acceleration sensor: take gravity out with a low-pass.
+                for (int i = 0; i < 3; i++) placementGravity[i] += 0.2f * (v[i] - placementGravity[i]);
+                ax -= placementGravity[0]; ay -= placementGravity[1]; az -= placementGravity[2];
+            }
             synchronized (MotionHost.this) {
-                phone.onRotationVector(v[0], v[1], v[2], v[3], event.timestamp / 1_000_000L);
+                boolean placed = placement.onAcceleration(event.timestamp / 1_000_000.0, ax, ay, az);
+                // The phone is down, but the head is usually still turning away from it: arm
+                // the re-anchor and let the pose stream fire it once the head settles too.
+                if (placed && forwarding && phoneAnchored) gate.phonePlaced();
             }
         }
-        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { /* only differences are used */ }
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { /* magnitude only */ }
     };
 
     // Decode state.
@@ -117,40 +129,80 @@ final class MotionHost {
     }
 
     /**
-     * Starts or stops pinning the sound stage to the phone's heading. The head is re-anchored
-     * at the same moment so the stage lands on the phone rather than jumping to it.
+     * Starts or stops pinning the sound stage to the phone. Turning it on pins the phone's
+     * direction to where the head faces right now, at once; from then on a phone that is put
+     * down re-pins it smoothly (bleed-to-zero) once the head is still. Turning it off leaves
+     * the stage where it is and plain head tracking continues from there.
      */
     synchronized void anchorToPhone(boolean enabled) {
-        if (enabled) {
-            if (!phone.anchored()) startPhoneSensor();
-            phone.anchor();
-        } else {
-            if (phone.anchored()) stopPhoneSensor();
-            phone.release();
+        phoneAnchored = enabled;
+        // Turning it on is a deliberate act done while looking at the phone, so the present
+        // facing becomes the phone's direction at once. Only an automatic re-pin after the
+        // phone was put down bleeds, since nothing the user did asks for that move.
+        if (enabled && forwarding) {
+            stage.recenter();
+            gate.reset();
         }
-        config.edit().putBoolean("phone_anchored", phone.anchored()).apply();
-        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "phone anchor " + (phone.anchored() ? "on" : "off"));
+        syncPlacement();
+        if (config != null) config.edit().putBoolean("phone_anchored", enabled).apply();
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "phone anchor " + (enabled ? "on" : "off"));
     }
 
-    synchronized boolean phoneAnchored() { return phone.anchored(); }
+    /** Restores "aim at phone" after a hub restart; the listener joins once the hub owns a session. */
+    synchronized void restorePhoneAnchor() {
+        phoneAnchored = config != null && config.getBoolean("phone_anchored", false);
+        if (!phoneAnchored) return;
+        syncPlacement();
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "phone anchor restored");
+    }
 
-    private void startPhoneSensor() {
+    /**
+     * Smooth re-anchor after the phone was put down: the facing the head settled on after
+     * turning becomes the phone's new direction and the old offset bleeds away. Called only once
+     * the head has turned since the phone went down and is still now (see
+     * {@link PhoneReanchorGate}).
+     */
+    private void reanchorLocked(String reason) {
+        if (!forwarding || !phoneAnchored) return;
+        long now = SystemClock.elapsedRealtime();
+        stage.reanchor(now);
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "re-anchor (" + reason + "), bleeding "
+            + String.format(Locale.US, "%.1f", stage.pendingDegrees()) + " deg");
+    }
+
+    /** The phone listener only runs while the hub owns the stage and aim-at-phone is on. */
+    private void syncPlacement() {
+        if (forwarding && phoneAnchored) startPlacementSensor();
+        else stopPlacementSensor();
+    }
+
+    private void startPlacementSensor() {
+        if (placementSensor != null) return;
         if (sensors == null) sensors = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
         if (sensors == null) return;
-        if (rotationSensor == null) rotationSensor = sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
-        if (rotationSensor != null) sensors.registerListener(sensorListener, rotationSensor, SensorManager.SENSOR_DELAY_GAME, main);
+        Sensor linear = sensors.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
+        Sensor chosen = linear != null ? linear : sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        if (chosen == null) return;
+        placementSensorType = chosen.getType();
+        placement.reset();
+        gate.reset();
+        Arrays.fill(placementGravity, 0f);
+        if (sensors.registerListener(placementListener, chosen, SensorManager.SENSOR_DELAY_UI, main)) {
+            placementSensor = chosen;
+        }
     }
 
-    private void stopPhoneSensor() {
-        if (sensors != null) sensors.unregisterListener(sensorListener);
+    private void stopPlacementSensor() {
+        if (placementSensor == null) return;
+        if (sensors != null) sensors.unregisterListener(placementListener);
+        placementSensor = null;
+        placement.reset();
     }
 
-    /** Restores "aim at phone" after a hub restart. The anchor is re-taken once the phone is at rest. */
-    synchronized void restorePhoneAnchor() {
-        if (!config.getBoolean("phone_anchored", false)) return;
-        startPhoneSensor();
-        phone.anchor();
-        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "phone anchor restored, awaiting heading");
+    /** Drops the phone listener and the session; used when the hub host is torn down. */
+    synchronized void close() {
+        stopForwardingNow();
+        stopPlacementSensor();
     }
 
     /** True when the hub should own the pose stream right now. */
@@ -170,37 +222,22 @@ final class MotionHost {
         poses++;
         long now = SystemClock.elapsedRealtime();
         lastPoseAt = now;
-        // The stage is measured from a reference pose: where the head was when tracking began,
-        // pulled toward the present by the drift compensator. A gyroscope with no magnetometer
-        // accumulates yaw error, and that slow pull is what keeps "straight ahead" from
-        // wandering off over a long session.
-        if (referenceOrigin == null) setReference(quaternion, now);
-        drift.setInput(now, quaternion[0], quaternion[1], quaternion[2], quaternion[3]);
-        double[] reference = multiply(referenceOrigin, drift.getOutput());
-        double[] raw = rotationVector(multiply(conjugate(reference), quaternion));
+        // As in AOSP libheadtracking, the stage origin uses the drift compensator's output
+        // directly: recent turns pass through at once, an offset held for a long time decays
+        // with a 60s constant. StageOrigin also retires a smooth re-anchor on top of it.
+        double[] relative = stage.onOrientation(now, quaternion[0], quaternion[1], quaternion[2], quaternion[3]);
+        // A placed phone re-anchors here, once the head has turned since and is still now.
+        if (forwarding && phoneAnchored
+                && gate.onOrientation(now, quaternion[0], quaternion[1], quaternion[2], quaternion[3])) {
+            reanchorLocked("phone placed");
+        }
+        double[] raw = rotationVector(relative);
         double[] calibrated = applyMatrix(matrix, raw);
-        phone.apply(calibrated);
         double[] vector = toHeadToStage(calibrated);
         if (forwarding && address != null) {
             spatialLink.pose(address, vector, now, ++poseSequence);
         }
         return true;
-    }
-
-    /** Head orientation the reference is built from; null until the first pose of a session. */
-    private double[] referenceOrigin;
-
-    /** Makes {@code orientation} the reference with no drift accumulated yet. */
-    private void setReference(double[] orientation, long now) {
-        referenceOrigin = orientation;
-        drift.reset();
-        drift.setInput(now, orientation[0], orientation[1], orientation[2], orientation[3]);
-    }
-
-    /** Forgets the reference; the next pose becomes it. Used whenever tracking restarts. */
-    private synchronized void clearReference() {
-        referenceOrigin = null;
-        drift.reset();
     }
 
     /** Starts hub-owned forwarding: fixed spatial on, then the pose bridge session. */
@@ -211,12 +248,10 @@ final class MotionHost {
             forwarding = spatialLink.startTracking(address);
             // Anchor on the next pose, as the app does when it starts tracking. The app cannot
             // hand over its reference when it dies (it gets no chance to send anything), and
-            // the hub starts from where the head is now.
-            clearReference();
-            // The stage reference is fresh (head forward now), so with aim-at-phone pin the
-            // anchor to the phone's present heading too; otherwise the rotation accumulated
-            // since the toggle would be subtracted from a reference that no longer has it.
-            phone.reAnchor();
+            // the hub starts from where the head is now; aim-at-phone takes the same facing.
+            stage.recenter();
+            gate.reset();
+            syncPlacement();
             HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "session started=" + forwarding);
         }
     }
@@ -225,6 +260,7 @@ final class MotionHost {
     synchronized void stopForwardingNow() {
         if (!forwarding) return;
         forwarding = false;
+        syncPlacement();
         HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "session stopped");
         spatialLink.stopTracking(address);
     }

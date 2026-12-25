@@ -8,9 +8,10 @@ import android.os.*
 import com.hyper.podsrx.R
 import com.hyper.podsrx.hook.BluetoothAudioWire
 import com.hyper.podsrx.hook.DiagnosticLog
-import com.hyper.podsrx.hook.PhoneAnchor
-import com.hyper.podsrx.hook.PoseDriftCompensator
+import com.hyper.podsrx.hook.PhonePlacementDetector
+import com.hyper.podsrx.hook.PhoneReanchorGate
 import com.hyper.podsrx.hook.SpatialWire
+import com.hyper.podsrx.hook.StageOrigin
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -47,8 +48,16 @@ data class SpatialState(
     ,val trackingRequested:Boolean=false,val trackingStarting:Boolean=false,val stopping:Boolean=false
     ,val calibrationMode:Boolean=false,val calibrationPreparing:Boolean=false,val notice: UiText = text("")
     ,val modeChanging:Boolean=false,val requestedMode:SpatialMode?=null
-    /** "Aim at phone": the hub pins the sound stage to the phone's heading. */
-    ,val phoneAnchored:Boolean=false,val phoneDelta:Double=0.0
+    /** "Aim at phone": the stage origin is pinned to the phone's direction; moving the phone re-pins it. */
+    ,val phoneAnchored:Boolean=false
+    /** Remaining bleed-to-zero correction angle of a smooth re-anchor, degrees. */
+    ,val phoneDelta:Double=0.0
+    /** Phone-placement detector state: "rest" or "moving". */
+    ,val placementState:String="rest"
+    /** Why the stage was last re-pinned ("aim at phone on", "phone placed") and when. */
+    ,val reanchorReason:String="",val reanchoredAt:Long=0L
+    /** True while a placed phone is waiting for the head to turn and settle before re-pinning. */
+    ,val reanchorArmed:Boolean=false
 ){
     val mode:SpatialMode? get()=when {
         !bridge -> null
@@ -74,6 +83,8 @@ data class SpatialState(
         .put("calibrationMode",calibrationMode).put("calibrationPreparing",calibrationPreparing).put("notice",notice.resolve(strings))
         .put("mode",mode?.name).put("modeChanging",modeChanging).put("requestedMode",requestedMode?.name)
         .put("phoneAnchored",phoneAnchored).put("phoneDelta",phoneDelta)
+        .put("placement",placementState).put("reanchorReason",reanchorReason).put("reanchoredAt",reanchoredAt)
+        .put("reanchorArmed",reanchorArmed)
 }
 
 /** Acquires and calibrates earbud motion, then forwards it to the Bluetooth renderer. */
@@ -120,35 +131,76 @@ class SpatialAudio(
     private var sequence=0L
     private var calibration=MotionCalibration()
     private var matrix:List<Double>?=null
-    /** Where the head was when tracking began, pulled toward the present over ~60s (see PoseDriftCompensator). */
-    private var referenceOrigin:Quaternion?=null
-    private val drift=PoseDriftCompensator()
-    /** "Aim at phone": the stage follows the phone's heading. Shared class with the hub. */
-    private val phoneAnchor=PhoneAnchor()
-    private var observingPhone=false
+    /** Stage origin: AOSP drift compensation plus Apple-style bleed-to-zero re-anchoring, shared with the hub. */
+    private val stage=StageOrigin()
+    /** "Aim at phone": the stage origin is pinned to the phone's direction. */
+    @Volatile private var phoneAnchored=phoneAnchoredPref
+    /** Watches the phone's linear acceleration while the app forwards poses with aim-at-phone on. */
+    private val placement=PhonePlacementDetector()
+    /** Holds a placed phone's re-anchor until the head has turned since and is still (a look at the phone). */
+    private val gate=PhoneReanchorGate()
+    private var observingPlacement=false
+    private var placementSensorType=0
+    private var placementMoving=false
+    private val placementGravity=FloatArray(3)
     private val sensorManager get()=context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    /** Feeds the shared anchor while the app is alive and poses are produced here. */
-    private val phoneSensor=object:SensorEventListener{
+    private val placementSensor=object:SensorEventListener{
         override fun onSensorChanged(event:SensorEvent){
-            if(event.sensor.type!=Sensor.TYPE_ROTATION_VECTOR)return
+            if(!observingPlacement||event.sensor.type!=placementSensorType)return
             val v=event.values
-            synchronized(this@SpatialAudio){phoneAnchor.onRotationVector(v[0].toDouble(),v[1].toDouble(),v[2].toDouble(),v[3].toDouble(),(event.timestamp/1_000_000.0))}
+            var ax=v[0].toDouble();var ay=v[1].toDouble();var az=v[2].toDouble()
+            if(placementSensorType==Sensor.TYPE_ACCELEROMETER){
+                // No linear-acceleration sensor: take gravity out with a low-pass.
+                for(i in 0..2)placementGravity[i]+=0.2f*(v[i]-placementGravity[i])
+                ax-=placementGravity[0];ay-=placementGravity[1];az-=placementGravity[2]
+            }
+            synchronized(this@SpatialAudio){
+                val settled=placement.onAcceleration(event.timestamp/1_000_000.0,ax,ay,az)
+                val moving=placement.moving()
+                if(moving!=placementMoving){
+                    placementMoving=moving
+                    state{it.copy(placementState=if(moving)"moving" else "rest")}
+                }
+                // The phone is down, but the head is usually still turning away from it: arm
+                // the re-anchor and let the pose stream fire it once the head settles too.
+                if(settled&&forwarding&&phoneAnchored)gate.phonePlaced()
+            }
         }
-        override fun onAccuracyChanged(sensor:Sensor,accuracy:Int){/* only heading differences are used */}
+        override fun onAccuracyChanged(sensor:Sensor,accuracy:Int){/* magnitude only */}
     }
-    private fun observePhone(enabled:Boolean){
-        if(enabled==observingPhone)return
+    private fun syncPlacement(){observePlacement(phoneAnchored&&forwarding)}
+    private fun observePlacement(enabled:Boolean){
+        if(enabled==observingPlacement)return
         try{
             val manager=sensorManager
             if(enabled){
-                val sensor=manager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?:return
-                manager.registerListener(phoneSensor,sensor,SensorManager.SENSOR_DELAY_GAME)
-                observingPhone=true
+                val m=manager?:return
+                val linear=m.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+                val sensor=linear?:m.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?:return
+                placementSensorType=if(linear!=null)Sensor.TYPE_LINEAR_ACCELERATION else Sensor.TYPE_ACCELEROMETER
+                placement.reset();placementGravity.fill(0f);placementMoving=false;gate.reset()
+                m.registerListener(placementSensor,sensor,SensorManager.SENSOR_DELAY_UI,Handler(Looper.getMainLooper()))
+                observingPlacement=true
             }else{
-                manager?.unregisterListener(phoneSensor)
-                observingPhone=false
+                manager?.unregisterListener(placementSensor)
+                observingPlacement=false
+                placement.reset();placementMoving=false;gate.reset()
+                state{it.copy(placementState="rest",reanchorArmed=false)}
             }
-        }catch(error:RuntimeException){DiagnosticLog.w("HyperPods-X","Phone heading sensor unavailable",error)}
+        }catch(error:RuntimeException){DiagnosticLog.w("HyperPods-X","Phone placement sensor unavailable",error)}
+    }
+    /**
+     * Smooth re-anchor after the phone was put down: the facing the head settled on after
+     * turning becomes the phone's new direction and the old offset bleeds away. Called only once
+     * the head has turned since the phone went down and is still now (see PhoneReanchorGate).
+     */
+    @Synchronized private fun reanchorStage(reason:String){
+        if(!forwarding||!phoneAnchored)return
+        val now=SystemClock.elapsedRealtime()
+        stage.reanchor(now.toDouble())
+        state{it.copy(phoneDelta=stage.pendingDegrees(),reanchorReason=reason,reanchoredAt=now,reanchorArmed=false)}
+        DiagnosticLog.i("HyperPods-X","re-anchor (%s), bleeding %.1f deg".format(java.util.Locale.US,reason,stage.pendingDegrees()))
+        DeviceRepository.saveDiagnostics()
     }
     private var latest:Quaternion?=null
     /** Newest computed stage vector and when it was captured; fed to the bridge at once on START. */
@@ -165,13 +217,10 @@ class SpatialAudio(
 
     fun start(){
         // Surface the persisted "aim at phone" choice and re-arm the hub: the hub may have
-        // restarted since the toggle was set and owns the compass listener.
+        // restarted since the toggle was set and needs the flag again.
         if (phoneAnchoredPref) {
+            phoneAnchored=true
             state{it.copy(phoneAnchored=true)}
-            // This process produces the poses while it is alive, so the anchor must live here too;
-            // the hub needs telling as well in case it restarted since the toggle was set.
-            observePhone(true)
-            phoneAnchor.anchor()
             scope.launch {
                 delay(2500) // let the hub handshake land first
                 PodsService.anchorToPhone(true)
@@ -365,9 +414,10 @@ class SpatialAudio(
                 ensureActive()
                 synchronized(this@SpatialAudio){
                     check(operation==generation&&active&&trackingRequested)
-                    // Start tracking from where the head is now. The stage's forward is reset
-                    // with it, so the phone anchor is re-pinned to the phone's present heading.
-                    referenceOrigin=latest;drift.reset();phoneAnchor.reAnchor()
+                    // Start tracking from where the head is now: the next pose is the stage's
+                    // origin (AOSP recenter() = reset the drift compensator). With aim-at-phone
+                    // this is the same as pinning the phone to the present facing.
+                    stage.recenter();gate.reset()
                 }
                 val result=request(SpatialWire.START,address=device.address)
                 ensureActive()
@@ -384,6 +434,7 @@ class SpatialAudio(
                         lastPose?.let{poseQueue.trySend(it)}
                     }
                 }
+                syncPlacement()
                 state{it.copy(nativeActive=true,trackingStarting=false,requestedMode=null)}
                 refresh()
             }catch(error:TimeoutCancellationException){
@@ -425,7 +476,7 @@ class SpatialAudio(
         if(!DeviceRepository.state.value.connected){DeviceRepository.message(R.string.connect_and_wear_both);return}
         DeviceRepository.update{it.copy(message="",messageCode=0,messageControl=null,messageText=text(""))}
         loadCalibration();active=true;session++;val generation=session
-        referenceOrigin=null;drift.reset();lastPose=null;latest=null;latestAt=0;poses=0;packets=0;rawSaved=0;rateAt=SystemClock.elapsedRealtime();rateCount=0;services.clear()
+        stage.recenter();gate.reset();lastPose=null;latest=null;latestAt=0;poses=0;packets=0;rawSaved=0;rateAt=SystemClock.elapsedRealtime();rateCount=0;services.clear()
         File(context.filesDir,"motion-sample.bin").delete()
         state{it.copy(motionActive=true,motionStatus=strings(R.string.subscribing_motion),packets=0,poses=0,rate=0,vector=emptyList(),collecting=false,acknowledgedService=-1,acknowledgementError=0,sensorServices="",ownershipStatus=strings(R.string.not_requested))}
         motionJob=scope.launch {
@@ -495,6 +546,7 @@ class SpatialAudio(
         if(active)write(MotionCodec.subscription(profileService,0,++requestSequence))
         val pendingMotion=motionJob
         active=false;forwarding=false;session++;motionJob?.cancel();motionJob=null
+        syncPlacement()
         val restore=ownershipTouched;val previous=ownershipBefore
         ownershipTouched=false;ownershipBefore=null;finishing=true
         state{it.copy(motionActive=false,nativeActive=false,motionStatus=reason.resolve(strings),collecting=false,rate=0,
@@ -535,24 +587,18 @@ class SpatialAudio(
         val now=SystemClock.elapsedRealtime();poses++;rateCount++
         if(event.service>0)profileService=event.service
         latest=event.orientation;latestAt=now
-        if(referenceOrigin==null){
-            // First pose of a session: it becomes the reference, with no drift accumulated yet.
-            referenceOrigin=event.orientation;drift.reset()
-            drift.setInput(now.toDouble(),event.orientation.x,event.orientation.y,event.orientation.z,event.orientation.w)
-        }
         if(DeviceRepository.state.value.spatial.collecting)calibration.sample(event.orientation)
-        drift.setInput(now.toDouble(),event.orientation.x,event.orientation.y,event.orientation.z,event.orientation.w)
-        val d=drift.getOutput()
-        val reference=referenceOrigin!!*Quaternion(d[0],d[1],d[2],d[3])
-        val raw=(reference.inverse()*event.orientation).rotationVector()
-        val calibrated0 = matrix?.let{MotionCalibration.apply(it,raw)}
-        var v:List<Double>?=null
-        if(calibrated0!=null){
-            val hid=calibrated0.toDoubleArray()
-            phoneAnchor.apply(hid)
-            v=MotionCalibration.toHeadToStage(hid.toList())
-        }else v=raw
-        val calibrated=calibrated0
+        // AOSP libheadtracking feeds the device quaternion into the drift compensator and uses
+        // its output directly as the head pose relative to the stage origin: recent turns pass
+        // through at once and an offset held for a long time decays with a 60s constant.
+        // StageOrigin layers the bleed-to-zero re-anchor on top of that.
+        val d=stage.onOrientation(now.toDouble(),event.orientation.x,event.orientation.y,event.orientation.z,event.orientation.w)
+        // A placed phone re-anchors here, once the head has turned since and is still now.
+        if(forwarding&&phoneAnchored&&gate.onOrientation(now.toDouble(),event.orientation.x,event.orientation.y,event.orientation.z,event.orientation.w))
+            reanchorStage("phone placed")
+        val raw=Quaternion(d[0],d[1],d[2],d[3]).rotationVector()
+        val calibrated=matrix?.let{MotionCalibration.apply(it,raw)}
+        val v:List<Double> = if(calibrated!=null) MotionCalibration.toHeadToStage(calibrated.toList()) else raw
         if(calibrated!=null){
             lastPose=now to v
             if(forwarding)poseQueue.trySend(now to v)
@@ -560,7 +606,7 @@ class SpatialAudio(
         if(now-lastUi>200){
             lastUi=now
             state{it.copy(packets=packets,poses=poses,rate=(rateCount*1000/(now-rateAt).coerceAtLeast(1)).toInt(),vector=v,
-                phoneDelta=phoneAnchor.delta(),motionStatus=strings(R.string.receiving_quaternion, event.service))}
+                phoneDelta=stage.pendingDegrees(),reanchorArmed=gate.armed(),motionStatus=strings(R.string.receiving_quaternion, event.service))}
         }
     }
     fun acknowledge(ack:Event.MotionAcknowledgement){if(active)state{it.copy(acknowledgedService=ack.service,acknowledgementError=ack.error)}}
@@ -588,21 +634,32 @@ class SpatialAudio(
         }
         DeviceRepository.saveDiagnostics()
     }
-    /** Toggles "aim at phone": the hub pins the stage to the phone's heading. Persisted here so
-     *  the UI can show the state before the hub answers, and re-pushed to the hub on connect. */
+    /**
+     * Toggles "aim at phone": the stage origin is pinned to the phone's direction. Turning it on
+     * pins the present facing at once. From then on a phone that is put down re-pins it smoothly
+     * once the head is still; turning it off leaves the stage where it is. Persisted here so the
+     * UI can show the state before the hub answers, and re-pushed to the hub on connect.
+     */
     @Synchronized fun setPhoneAnchored(enabled:Boolean){
         modePrefs.edit().putBoolean("phone_anchored",enabled).apply()
-        if(enabled){observePhone(true);phoneAnchor.anchor()}else{phoneAnchor.release();observePhone(false)}
-        state{it.copy(phoneAnchored=enabled,phoneDelta=phoneAnchor.delta())}
-        // The hub has its own anchor for when this app is gone.
+        phoneAnchored=enabled
+        // Turning it on is a deliberate act done while looking at the phone, so the present
+        // facing becomes the phone's direction at once. Only an automatic re-pin after the
+        // phone was put down bleeds, since nothing the user did asks for that move.
+        if(enabled&&forwarding){stage.recenter();gate.reset();state{it.copy(phoneDelta=0.0,reanchorReason="aim at phone on",reanchoredAt=SystemClock.elapsedRealtime())}}
+        syncPlacement()
+        state{it.copy(phoneAnchored=enabled,phoneDelta=stage.pendingDegrees())}
+        // The hub has its own pin for when this app is gone.
         PodsService.anchorToPhone(enabled)
     }
 
     @Synchronized fun recenter(){
         if(!forwarding||SystemClock.elapsedRealtime()-latestAt>250)return
-        // The current pose becomes "straight ahead", and drift is measured from it afresh.
-        // With aim-at-phone the anchor is re-pinned to the phone's present heading as well.
-        referenceOrigin=latest;drift.reset();phoneAnchor.reAnchor()
+        // The current pose becomes "straight ahead": the next sample is the stage's new origin
+        // (AOSP recenter(), no bleed). With aim-at-phone this re-pins the phone to the present
+        // facing at once, which is what the button asks for.
+        stage.recenter();gate.reset()
+        state{it.copy(phoneDelta=0.0)}
         notice(text(R.string.recentered))
     }
     fun forwarding(enabled:Boolean){scope.launch{
@@ -612,12 +669,14 @@ class SpatialAudio(
         val result=request(SpatialWire.START)
         if(!active||session!=generation){request(SpatialWire.STOP);return@launch}
         forwarding=result.getBoolean("ok")
+        syncPlacement()
         state{it.copy(nativeActive=forwarding,status=result.getString("status",strings(R.string.system_tracking_start_failed)))}
         if(!forwarding)DeviceRepository.message(result.getString("status",strings(R.string.system_tracking_start_failed)))
         refresh()
     }}
     private suspend fun disableForwarding(){
         forwarding=false
+        syncPlacement()
         request(SpatialWire.STOP)
         state{it.copy(nativeActive=false)}
     }
@@ -758,7 +817,7 @@ class SpatialAudio(
         finally{withContext(NonCancellable){request(SpatialWire.STOP)};selfTesting=false;state{it.copy(selfTesting=false)};refresh()}
     }}
     fun close(){
-        observePhone(false)
+        observePlacement(false)
         if (observingAudioHost) {
             observingAudioHost = false
             try {

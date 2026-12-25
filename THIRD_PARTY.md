@@ -43,6 +43,13 @@ Source: https://github.com/librepods-org/librepods/tree/main/android/app/src/mai
 HyperPods was researched for Xiaomi integration ideas. Its old Xposed/Yuki entry and
 bundled artwork were not copied. Source: https://github.com/Mo-SeTian/HyperPods/tree/aap
 
+`PoseDriftCompensator` and `StillnessDetector` in `core/wire` are ports of the Android Open
+Source Project's `media/libheadtracking` (Apache-2.0, Copyright (C) The Android Open Source
+Project), rotation-only, with the Javadoc rewritten. `BleedToZero` and `PhoneReanchorGate` are
+original code that follows the re-centering behaviour described in Apple's
+US20220103965A1 ("Adaptive audio centering"); that patent publishes no rate constants, so the
+values here are this project's own.
+
 Runtime dependencies include Miuix 0.9.5-593e74a4-SNAPSHOT (Apache-2.0), libxposed API/Service 102.0.0
 (Apache-2.0), HiddenApiBypass 6.2 (Apache-2.0), Kotlin, Compose, AndroidX and coroutines.
 GPL-3.0 and Apache-2.0 license texts and this notice are included in the app's

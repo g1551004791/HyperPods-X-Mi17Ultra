@@ -296,7 +296,7 @@
     <string name="calibration_motion_insufficient">"Not enough movement, or movement in another direction. Face forward and try again"</string>
     <string name="calibration_saved">"Calibration saved. You can enable dynamic head tracking"</string>
     <string name="calibration_inconsistent">"Three-axis calibration is inconsistent. Record it again"</string>
-    <string name="recentered">"Recentered. Keep the phone in the same position"</string>
+    <string name="recentered">"Recentered: the stage is aligned with your current facing"</string>
     <string name="motion_and_calibration_required">"Start the motion stream and complete three-axis calibration first"</string>
     <string name="system_tracking_start_failed">"Failed to start system tracking"</string>
     <string name="tracking_stopped_removed">"Earbuds disconnected or removed. Dynamic tracking stopped"</string>
@@ -461,8 +461,8 @@
     <string name="calibration_follow_actions">"Follow the instructions for three head movements"</string>
     <string name="recenter_facing_phone">"Face Your Phone and Recenter"</string>
     <string name="recenter_description">"Set the forward direction again after moving your phone"</string>
-    <string name="aim_at_phone">"Stage follows phone"</string>
-    <string name="aim_at_phone_description">"Pins the sound stage to where the phone is: turning the phone turns the stage, turning your head leaves the source in place. Aim again after moving the phone."</string>
+    <string name="aim_at_phone">"Aim at phone"</string>
+    <string name="aim_at_phone_description">"Pins the sound stage to the phone: looking around moves the source, while the phone itself is only a point, so turning or tilting it changes nothing. After the phone is moved, glance at it and the stage re-aligns smoothly once your head comes to rest."</string>
     <string name="aim_at_phone_hint">"Face the phone, then turn on"</string>
     <string name="minimum_tone_volume">"The minimum tone volume is 15"</string>
     <string name="write_not_verified">"Writing has not been verified. Only the value reported by the earbuds is shown"</string>

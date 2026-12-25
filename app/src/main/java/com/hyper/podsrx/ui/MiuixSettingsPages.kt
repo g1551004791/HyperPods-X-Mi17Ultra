@@ -222,7 +222,7 @@ private fun LazyListScope.spatialSettings(state: PodsState, strings: Strings) {
             "aimPhone" -> ToggleRow("声场对准手机", "", spatial.phoneAnchored, enabled = spatial.nativeActive && !spatial.trackingStarting) { PodsService.spatialAnchorPhone(it) }
         }
     }
-    if (spatial.phoneAnchored) miuixFootnote("aimPhoneHelp", "声场固定在手机所在方向：转动手机时跟随，转动头部时声源不动。挪动手机后请重新对准。")
+    if (spatial.phoneAnchored) miuixFootnote("aimPhoneHelp", "声场中心对准手机所在方向：转头时声源保持原位，手机只当作空间中的一个点，自身转动或倾斜不影响声场。挪动手机后看它一眼，头部停稳时声场会平滑地重新对准。")
     if (!spatial.calibrated) miuixFootnote("calibrationHelp", "首次使用头部追踪前，请先完成三轴校准。")
     if (spatial.notice.isNotBlank()) miuixFootnote("spatialNotice", spatial.notice.resolve(strings))
 }

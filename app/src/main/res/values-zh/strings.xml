@@ -293,7 +293,7 @@
     <string name="calibration_motion_insufficient">"本步动作不足或混入其他方向，请回正后重试"</string>
     <string name="calibration_saved">"校准已保存，可以开启动态头部追踪"</string>
     <string name="calibration_inconsistent">"三轴校准不一致，请重新记录"</string>
-    <string name="recentered">"已回中，请保持手机位置固定"</string>
+    <string name="recentered">"已回中，声场已对准当前朝向"</string>
     <string name="motion_and_calibration_required">"请先取得姿态流并完成三轴校准"</string>
     <string name="system_tracking_start_failed">"系统追踪启动失败"</string>
     <string name="tracking_stopped_removed">"耳机断开或已摘下，动态追踪已停止"</string>
@@ -459,7 +459,7 @@
     <string name="recenter_facing_phone">"正视手机并回中"</string>
     <string name="recenter_description">"手机位置改变后，重新确定前方"</string>
     <string name="aim_at_phone">"声场对准手机"</string>
-    <string name="aim_at_phone_description">"声场固定在手机所在方向：转动手机时跟随，转动头部时声源不动。挪动手机后请重新对准。"</string>
+    <string name="aim_at_phone_description">"声场中心对准手机所在方向：转头时声源保持原位，手机只当作空间中的一个点，自身转动或倾斜不影响声场。挪动手机后看它一眼，头部停稳时声场会平滑地重新对准。"</string>
     <string name="aim_at_phone_hint">"请正视手机后开启"</string>
     <string name="minimum_tone_volume">"最低提示音量为15"</string>
     <string name="write_not_verified">"写入尚未验证，当前仅显示耳机报告值"</string>

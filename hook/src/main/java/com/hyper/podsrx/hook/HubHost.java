@@ -476,6 +476,7 @@ final class HubHost extends Binder implements ScanEngine.Listener, Advertisement
         if (spatialLink != null) spatialLink.close();
         spatialLink = null;
         if (nativeAacp != null) nativeAacp.close();
+        if (motion != null) motion.close();
         unlinkCallback();
         scan.close();
         lid.close();
