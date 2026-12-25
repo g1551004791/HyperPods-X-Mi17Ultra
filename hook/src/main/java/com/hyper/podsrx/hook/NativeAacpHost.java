@@ -221,6 +221,7 @@ final class NativeAacpHost {
             forgetLink();
             link = new Link(socket, ++sequence);
             send(true, null);
+            linkEstablished();
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             DiagnosticLog.w(TAG, "Native AACP socket unavailable", error);
         }
@@ -291,19 +292,63 @@ final class NativeAacpHost {
      */
     synchronized void motionRouteReady() {
         if (closed || motion == null || !motion.ownsTracking()) return;
+        // Record the intent first: the AACP socket may not exist yet (the app died during a
+        // reconnect). linkEstablished() re-checks this intent when the socket comes up.
+        motionWanted = true;
         if (setupStep >= 0) return; // handshake already running or done
+        if (!socketLive()) {
+            HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "takeover deferred: no AACP socket yet");
+            return;
+        }
         setupStep = 0;
         motionServiceIndex = 0;
         motionHandler.post(this::advanceMotionSetup);
     }
 
+    private boolean socketLive() {
+        return !closed && link != null && link.socket.isConnected();
+    }
+
+    /** The hub wants head tracking and is waiting for a socket to drive it. */
+    private boolean motionWanted;
+
+    /** Called whenever a fresh AACP socket is observed: resume a deferred takeover. */
+    private synchronized void linkEstablished() {
+        if (!motionWanted || setupStep >= 0 || !socketLive()) return;
+        if (motion == null || !motion.ownsTracking()) { motionWanted = false; return; }
+        HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "socket up, resuming takeover");
+        setupStep = 0;
+        motionServiceIndex = 0;
+        motionHandler.post(this::advanceMotionSetup);
+    }
+
+    /** Called when the AACP socket goes away: abandon this handshake, keep the intent. */
+    private synchronized void linkLost() {
+        motionHandler.removeCallbacksAndMessages(null);
+        if (setupStep >= 0) {
+            setupStep = -1;
+            HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "socket lost during takeover (will resume)");
+        }
+        if (motion != null) motion.stopForwardingNow();
+    }
+
+    private int setupRetries;
+
     private synchronized void advanceMotionSetup() {
         if (closed || setupStep < 0 || setupStep >= MOTION_SETUP.size()) return;
         if (!writeDirect(MOTION_SETUP.get(setupStep))) {
-            HyperPodsModule.frameworkLog(Log.WARN, "HyperPods-Motion", "setup step " + setupStep + " write failed");
-            setupStep = -1;
+            // The socket can drop between the route check and the write (reconnect in flight).
+            // Back off and retry a few times; linkLost() clears the state if it is really gone.
+            if (++setupRetries > 5) {
+                HyperPodsModule.frameworkLog(Log.WARN, "HyperPods-Motion", "setup step " + setupStep + " write failed, giving up");
+                setupStep = -1;
+                return;
+            }
+            HyperPodsModule.frameworkLog(Log.INFO, "HyperPods-Motion", "setup step " + setupStep + " write failed, retry " + setupRetries);
+            motionHandler.postDelayed(this::advanceMotionSetup, 400);
             return;
         }
+        setupRetries = 0;
         setupStep++;
         if (setupStep < MOTION_SETUP.size()) {
             motionHandler.postDelayed(this::advanceMotionSetup, 150);
@@ -352,6 +397,7 @@ final class NativeAacpHost {
 
     /** Called when tracking must stop (app took over, mode changed, earbuds gone). */
     synchronized void motionRouteLost() {
+        motionWanted = false;
         setupStep = -1;
         motionHandler.removeCallbacksAndMessages(null);
         if (motion != null) motion.stopForwardingNow();
@@ -373,6 +419,7 @@ final class NativeAacpHost {
         if (link == null) return;
         send(false, null);
         link = null;
+        linkLost();
     }
 
     private void send(boolean connected, byte[] packet) {
