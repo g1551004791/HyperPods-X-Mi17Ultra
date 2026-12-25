@@ -162,7 +162,10 @@ class SpatialAudio(
     private val followMs=1500L
     private fun following():Boolean {
         val s=DeviceRepository.state.value.spatial
+        // A pending auto-resume follows the route too: without this the refresh loop dozes
+        // while waiting for the system to hand the route back, and the resume never fires.
         return DeviceRepository.pagesVisible.value>0||active||forwarding||s.calibrationMode||s.modeChanging||s.trackingRequested
+            ||(modePrefs.getBoolean("head_tracking",false)&&!forwarding)
     }
     private suspend fun bind():IBinder?=withContext(Dispatchers.Main){
         remote?.takeIf{it.isBinderAlive}?.let{return@withContext it}
@@ -381,14 +384,20 @@ class SpatialAudio(
             } else if (ownershipBefore == 1) state { it.copy(ownershipStatus = strings(R.string.control_session_owned)) }
             val discovered=services.values.filter{it.name.equals("devmotion6",true)}.map{it.id}
             val candidates=if(discovered.isNotEmpty())discovered else listOf(15,16,14,6)
-            for(candidate in candidates){
-                if(!active||session!=generation)return@launch
-                profileService=candidate
-                state{it.copy(motionStatus=strings(R.string.subscribing_motion_service, candidate),acknowledgedService=-1,acknowledgementError=0)}
-                if(!write(MotionCodec.subscription(candidate,20000,++requestSequence))){stopMotion(text(R.string.motion_subscription_failed));return@launch}
-                delay(4000)
+            // First pass waits 4s per candidate; a failed pass retries quickly so an
+            // auto-resume right after (re)connect does not sit on a stale candidate.
+            for(round in 0..1){
+                for(candidate in candidates){
+                    if(!active||session!=generation)return@launch
+                    profileService=candidate
+                    state{it.copy(motionStatus=strings(R.string.subscribing_motion_service, candidate),acknowledgedService=-1,acknowledgementError=0)}
+                    if(!write(MotionCodec.subscription(candidate,20000,++requestSequence))){stopMotion(text(R.string.motion_subscription_failed));return@launch}
+                    delay(if(round==0)4000L else 800L)
+                    if(poses>0)break
+                    write(MotionCodec.subscription(candidate,0,++requestSequence))
+                }
                 if(poses>0)break
-                write(MotionCodec.subscription(candidate,0,++requestSequence))
+                if(round==0)state{it.copy(motionStatus=strings(R.string.resuming_head_tracking))}
             }
             if(poses==0){stopMotion(text(R.string.quaternion_missing));return@launch}
             while(active&&session==generation){
@@ -530,7 +539,6 @@ class SpatialAudio(
             }
         }
     }
-
     @Synchronized fun wearing(event: Event.Wearing) {
         if (event.inEarCount == 0) {
             disconnected(lostControl = false)

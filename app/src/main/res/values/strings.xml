@@ -285,6 +285,7 @@
     <string name="requested_unconfirmed">"Requested, not yet confirmed by device"</string>
     <string name="control_session_owned">"Control session already owned"</string>
     <string name="subscribing_motion_service">"Subscribing to motion service %1$s"</string>
+    <string name="resuming_head_tracking">"Resuming head tracking…"</string>
     <string name="motion_subscription_failed">"Failed to send motion subscription"</string>
     <string name="quaternion_missing">"No readable quaternion motion received. Subscription stopped"</string>
     <string name="motion_stream_interrupted">"Motion stream interrupted. Subscription stopped"</string>

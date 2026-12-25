@@ -282,6 +282,7 @@
     <string name="requested_unconfirmed">"已请求，尚无设备确认"</string>
     <string name="control_session_owned">"当前已拥有控制会话"</string>
     <string name="subscribing_motion_service">"订阅姿态服务 %1$s"</string>
+    <string name="resuming_head_tracking">"正在恢复头部追踪…"</string>
     <string name="motion_subscription_failed">"姿态订阅发送失败"</string>
     <string name="quaternion_missing">"尚未收到可解析的四元数姿态，已停止订阅"</string>
     <string name="motion_stream_interrupted">"姿态流已中断，已停止订阅"</string>
